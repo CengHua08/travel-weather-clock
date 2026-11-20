@@ -675,6 +675,7 @@ void startPortal() {
   WiFi.disconnect();
   WiFi.softAP(apName, "12345678");
   dns.start(53, "*", WiFi.softAPIP());
+  server.begin();          // AP 网络接口已就绪，安全
   Serial.printf("配网热点: %s pass=12345678 ip=%s\n",
                 apName, WiFi.softAPIP().toString().c_str());
   drawPortalMain();
@@ -824,6 +825,7 @@ void setupServerRoutes() {
     server.send(200, "application/json", "{\"ok\":1,\"msg\":\"正在连接\"}");
     if (tryConnect(15000)) {
       if (portalMode) exitPortal();
+      server.begin();      // 网络接口就绪后重新监听
       onWifiReady();
       Serial.printf("WiFi已切换: %s\n", cfgSsid);
     } else {
@@ -897,13 +899,13 @@ void setup() {
   randomSeed(esp_random());
   precipInit();
 
-  setupServerRoutes();
-  server.begin();
+  setupServerRoutes();   // 只注册路由；server.begin() 必须等网络接口就绪后再调
 
   uint32_t t0 = millis();
   if (tryConnect(12000)) {
     wifiReady = true;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
+    server.begin();        // STA 网络接口已就绪，安全
     onWifiReady();
     updateScene(true);     // 渲染场景底图（内含文字补画）
     fetchWeather();
