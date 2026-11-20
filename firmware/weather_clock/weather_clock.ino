@@ -84,6 +84,7 @@ DNSServer dns;
 char    cfgSsid[33]  = "test";
 char    cfgPass[64]  = "YOUR_WIFI_PASSWORD";
 char    cfgCity[24]  = "湘潭";
+char    cfgDisp[40]  = "湘潭";      // 显示名称（可含区县，如 湘潭市雨湖区）
 uint8_t cfgBright    = 80;          // 0-100
 bool    portalMode   = false;
 bool    wifiReady    = false;
@@ -93,7 +94,7 @@ bool    pendingRefetch = false;
 
 char  wText[24] = "--";
 int   wTemp = 0, wCode = 0;
-char  wCity[24] = "湘潭";
+char  wCity[40] = "湘潭";
 bool  weatherReady = false;
 uint32_t lastFetchMs = 0, lastFetchTryMs = 0;
 time_t lastFetchT = 0;
@@ -105,17 +106,20 @@ void loadConfig() {
   prefs.getString("ssid", cfgSsid, sizeof(cfgSsid));
   prefs.getString("pass", cfgPass, sizeof(cfgPass));
   prefs.getString("city", cfgCity, sizeof(cfgCity));
+  prefs.getString("disp", cfgDisp, sizeof(cfgDisp));
   cfgBright = prefs.getUChar("bright", 80);
   prefs.end();
   if (!cfgSsid[0])  snprintf(cfgSsid, sizeof(cfgSsid), "%s", DEF_SSID);
   if (!cfgPass[0])  snprintf(cfgPass, sizeof(cfgPass), "%s", DEF_PASS);
   if (!cfgCity[0])  snprintf(cfgCity, sizeof(cfgCity), "%s", DEF_CITY);
+  if (!cfgDisp[0])  snprintf(cfgDisp, sizeof(cfgDisp), "%s", cfgCity);
 }
 void saveConfig() {
   prefs.begin("wclock", false);
   prefs.putString("ssid", cfgSsid);
   prefs.putString("pass", cfgPass);
   prefs.putString("city", cfgCity);
+  prefs.putString("disp", cfgDisp);
   prefs.putUChar("bright", cfgBright);
   prefs.end();
 }
@@ -290,7 +294,7 @@ bool fetchWeather() {
         strncpy(wText, vt.as<const char*>(), sizeof(wText) - 1);
         wTemp = doc["results"][0]["now"]["temperature"].as<int>();
         wCode = doc["results"][0]["now"]["code"].as<int>();
-        strncpy(wCity, cfgCity, sizeof(wCity) - 1);
+        strncpy(wCity, cfgDisp, sizeof(wCity) - 1);
         weatherReady = true; fetchErr[0] = 0;
         lastFetchMs = millis();
         time(&lastFetchT);
@@ -321,7 +325,8 @@ bool autoLocate() {
         const char* city = vc.as<const char*>();
         if (city[0] && strlen(city) <= 20) {
           snprintf(cfgCity, sizeof(cfgCity), "%s", city);
-          snprintf(wCity, sizeof(wCity), "%s", city);
+          snprintf(cfgDisp, sizeof(cfgDisp), "%s", city);
+          snprintf(wCity, sizeof(wCity), "%s", cfgDisp);
           saveConfig();
           ok = true;
           Serial.printf("定位成功: %s\n", city);
@@ -430,7 +435,7 @@ void drawPortalMain() {
 }
 
 void drawOled() {
-  oled.clear();
+  // 不清屏：按行用不透明背景覆盖，避免全屏 clear 造成 1Hz 闪动
   char b[48];
   if (portalMode) {
     snprintf(b, sizeof(b), "AP %s", WiFi.softAPSSID().c_str());
@@ -440,17 +445,17 @@ void drawOled() {
     drawCNText(oled, 0, 48, "配网模式 等待手机", TFT_WHITE, TFT_BLACK);
     return;
   }
-  snprintf(b, sizeof(b), "IP %s", wifiReady ? WiFi.localIP().toString().c_str() : "----");
+  snprintf(b, sizeof(b), "IP %-16s", wifiReady ? WiFi.localIP().toString().c_str() : "----");
   drawCNText(oled, 0, 0, b, TFT_WHITE, TFT_BLACK);
-  snprintf(b, sizeof(b), "RSSI %d dBm", WiFi.RSSI());
+  snprintf(b, sizeof(b), "RSSI %-4d dBm", WiFi.RSSI());
   drawCNText(oled, 0, 16, b, TFT_WHITE, TFT_BLACK);
   uint32_t up = millis() / 1000;
-  snprintf(b, sizeof(b), "up %02lu:%02lu heap %luK",
-           (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60),
+  snprintf(b, sizeof(b), "up %02lu:%02lu %3luK",
+           (unsigned long)(up / 3600) % 100, (unsigned long)((up / 60) % 60),
            (unsigned long)(ESP.getFreeHeap() / 1024));
   drawCNText(oled, 0, 32, b, TFT_WHITE, TFT_BLACK);
-  snprintf(b, sizeof(b), "天气 %s %dC %s", weatherReady ? wText : "--",
-           weatherReady ? wTemp : 0, portalMode ? "AP" : (wifiReady ? "" : "off"));
+  snprintf(b, sizeof(b), "天气 %-12s %3dC", weatherReady ? wText : "--",
+           weatherReady ? wTemp : -99);
   drawCNText(oled, 0, 48, b, TFT_WHITE, TFT_BLACK);
 }
 
@@ -724,9 +729,12 @@ small{color:#5e7397}
 </div><small id="mode"></small></div>
 
 <h2>城市设置</h2>
-<div class="card"><input id="cityIn" placeholder="城市名（中文）">
+<div class="card">
+<input id="cityIn" placeholder="天气城市（地级市，如 湘潭）">
+<input id="dispIn" placeholder="显示位置（可含区县，如 湘潭市雨湖区）">
 <button onclick="setCity()">保存城市</button>
-<button class="orange" onclick="locate()">自动定位</button></div>
+<button class="orange" onclick="locate()">自动定位</button>
+<small>免费天气接口只支持地级市；想要区县级显示请手填"显示位置"，自动定位返回市级</small></div>
 
 <h2>背光亮度</h2>
 <div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
@@ -750,9 +758,9 @@ async function st(){try{const r=await fetch('/api/status');const d=await r.json(
 $('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
 $('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
 $('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
-$('cityIn').value=d.city||'';$('mode').textContent=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');}catch(e){}}
+$('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';$('mode').textContent=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');}catch(e){}}
 async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
-async function setCity(){const r=await post('/api/city',{city:$('cityIn').value});alert(r.ok?'已保存，正在刷新天气':'失败: '+(r.msg||''));st()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?'已保存，正在刷新天气':'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'定位到: '+r.city:'定位失败'+(r.msg?': '+r.msg:''));st()}
 async function setBright(){$('brv').textContent=$('br').value+'%';await post('/api/bright',{v:$('br').value})}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
@@ -775,6 +783,7 @@ void setupServerRoutes() {
     doc["mode"]   = portalMode ? "ap" : "sta";
     doc["online"] = wifiReady;
     doc["city"]   = cfgCity;
+    doc["disp"]   = cfgDisp;
     doc["weather"] = weatherReady ? wText : "--";
     doc["temp"]   = weatherReady ? wTemp : -99;
     doc["bright"] = cfgBright;
@@ -797,10 +806,12 @@ void setupServerRoutes() {
   });
 
   server.on("/api/city", HTTP_POST, [] {
-    String c = server.arg("city");
-    c.trim();
-    if (!c.length() || c.length() > 20) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"城市名为1-7个汉字\"}"); return; }
+    String c = server.arg("city"), d2 = server.arg("disp");
+    c.trim(); d2.trim();
+    if (!c.length() || c.length() > 20) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"天气城市为1-7个汉字(地级市)\"}"); return; }
+    if (d2.length() > 36) d2 = d2.substring(0, 36);
     snprintf(cfgCity, sizeof(cfgCity), "%s", c.c_str());
+    snprintf(cfgDisp, sizeof(cfgDisp), "%s", d2.length() ? d2.c_str() : c.c_str());
     saveConfig();
     pendingRefetch = true;
     server.send(200, "application/json", "{\"ok\":1}");
