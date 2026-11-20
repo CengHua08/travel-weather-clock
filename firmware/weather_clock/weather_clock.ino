@@ -125,6 +125,56 @@ void applyBrightness() {
   ledcWrite(18, duty);
 }
 
+// ============ 场景引擎：全局数据（行为函数在文件后部）============
+enum Scene { SC_SUNNY, SC_CLOUDY, SC_OVERCAST, SC_RAIN, SC_SNOW, SC_NIGHT };
+Scene curScene = SC_CLOUDY;
+
+#define RGB565(r,g,b) ((((uint32_t)(r)&0xF8)<<8)|(((g)&0xFC)<<3)|((b)>>3))
+
+// 场景调色板（全局共享色）
+uint16_t skyTop, skyBot, gGround, gHill, gCloud, gCloudD, gSun, gCity, gWin, gRain, gFg, gAcc;
+
+LGFX_Sprite band(&tft);   // 320x40 带状精灵，整屏分 6 条推送
+bool bandOK = false;
+int  driftStep = 0;
+
+// 云位置表：{基准x, y, rx, ry}（避开时钟区 y<58 与日期区 y64-92）
+struct CloudDef { int16_t x, y, rx, ry; };
+const CloudDef cloudsByScene[][4] = {
+  /*SUNNY*/   { {90,105,26,11}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} },
+  /*CLOUDY*/  { {70,95,30,12}, {150,125,24,10}, {36,148,20,9}, {0,0,0,0} },
+  /*OVERCAST*/{ {50,70,34,13}, {140,95,30,12}, {90,135,28,11}, {180,110,26,10} },
+  /*RAIN*/    { {80,85,34,13}, {160,95,28,11}, {0,0,0,0}, {0,0,0,0} },
+  /*SNOW*/    { {90,75,32,12}, {165,100,26,10}, {0,0,0,0}, {0,0,0,0} },
+  /*NIGHT*/   { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} },
+};
+// 城市建筑：{x, w, h}（基线 y=200，控制在 x<192 避开天气面板区）
+const int16_t buildings[][3] = {
+  {4,20,30},{30,14,50},{50,22,34},{78,16,58},{100,20,38},
+  {126,14,28},{146,18,44},{170,22,32},
+};
+// 星星位置（夜，活动区 y92-198 左半屏）
+const int16_t stars[][2] = { {24,96},{66,120},{118,92},{150,148},{102,166},{184,112},{38,150},{132,178} };
+// 雨雪粒子
+struct Drop { int x, y, v; };
+Drop drops[14];
+int  dropTick = 0;
+
+uint16_t lerp565(uint16_t a, uint16_t b, uint8_t t) {
+  int r1 = (a >> 11) & 0x1F, g1 = (a >> 5) & 0x3F, b1 = a & 0x1F;
+  int r2 = (b >> 11) & 0x1F, g2 = (b >> 5) & 0x3F, b2 = b & 0x1F;
+  return ((r1 + ((r2 - r1) * t) / 255) << 11) | ((g1 + ((g2 - g1) * t) / 255) << 5) | (b1 + ((b2 - b1) * t) / 255);
+}
+uint16_t skyColor(int y) {
+  if (y >= 200) return gGround;
+  return lerp565(skyTop, skyBot, (y * 255) / 199);
+}
+
+void paintSkyRect(int x, int y, int w, int h) {   // 文字区补天空底色
+  for (int yy = y; yy < y + h && yy < 200; yy++)
+    tft.fillRect(x, yy, w, 1, skyColor(yy));
+}
+
 // ============ 中文文本绘制（ASCII+字模混合，通用绘制目标）============
 // 字模表按码点升序排列（全 3 字节 UTF-8，字节序=码点序），二分查找
 static const CnGlyph* findGlyph(const char* utf8) {
@@ -165,6 +215,43 @@ int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
         buf[i] = on ? fg : bg;
       }
       g.pushImage(x, y, 16, 16, buf);
+    } else {
+      g.drawRect(x, y, 16, 16, fg);
+    }
+    x += 16;
+  }
+  return x;
+}
+
+// 透明背景版：只画字形，bg 位置用透明色跳过（叠加在场景上用）
+#define CN_T_MAGIC 0x0000
+int16_t drawCNTextT(lgfx::LGFX_Device& g, int16_t x, int16_t y,
+                    const char* s, uint16_t fg) {
+  static uint16_t buf[256];
+  g.setFont(&lgfx::fonts::Font2);
+  while (*s) {
+    uint8_t c = (uint8_t)*s;
+    if (c < 0x80) {
+      char t[2] = { (char)c, 0 };
+      g.setTextColor(fg);
+      g.setCursor(x, y);
+      g.print(t);
+      x += g.textWidth(t);
+      s++;
+      continue;
+    }
+    char ch[4]; int n = (c & 0xE0) == 0xC0 ? 2 : 3;
+    int got = 0;
+    for (int i = 0; i < n && *s; i++) { ch[i] = *s++; got++; }
+    if (got < n) break;
+    ch[n] = 0;
+    const CnGlyph* gl = findGlyph(ch);
+    if (gl) {
+      for (int i = 0; i < 256; i++) {
+        bool on = gl->bits[(i >> 4) * 2 + ((i & 15) >> 3)] & (0x80 >> (i & 7));
+        buf[i] = on ? fg : CN_T_MAGIC;
+      }
+      g.pushImage(x, y, 16, 16, buf, CN_T_MAGIC);
     } else {
       g.drawRect(x, y, 16, 16, fg);
     }
@@ -249,28 +336,32 @@ bool autoLocate() {
 
 // ============ 大屏布局 ============
 void drawWeatherPanel() {
-  tft.fillRect(196, 0, 124, 192, C_BG);
   if (portalMode) {
+    tft.fillRect(196, 0, 124, 192, C_BG);
     drawCNText(tft, 204, 10, "配网模式", C_WARN, C_BG);
     return;
   }
-  drawCNText(tft, 204, 10, wCity, C_DIM, C_BG);
-  drawCNText(tft, 204, 34, wText, C_FG, C_BG);
+  paintSkyRect(196, 0, 124, 200);
+  tft.fillRect(192, 0, 2, 192, C_DIM);
+  drawCNTextT(tft, 204, 10, wCity, gFg);
+  drawCNTextT(tft, 204, 34, wText, gFg);
   if (weatherReady) {
     tft.setFont(&lgfx::fonts::Font6);
-    tft.setTextColor(C_WARN, C_BG);
+    tft.setTextColor(C_WARN);
     tft.setCursor(204, 62);
     tft.printf("%d", wTemp);
     int w = tft.textWidth(String(wTemp).c_str());
-    drawCNText(tft, 204 + w + 6, 70, "℃", C_WARN, C_BG);
+    drawCNTextT(tft, 204 + w + 6, 70, "℃", C_WARN);
   } else {
-    drawCNText(tft, 204, 62, fetchErr, C_DIM, C_BG);
+    drawCNTextT(tft, 204, 62, fetchErr, C_WARN);
   }
 }
 
 void drawClock() {
-  tft.setFont(&lgfx::fonts::Font7);
-  tft.setTextColor(C_FG, C_BG);
+  paintSkyRect(8, 8, 148, 50);           // 时钟区补天空底（避开 y35+ 的太阳/月亮）
+  paintSkyRect(160, 8, 32, 26);          // 秒区补天空底
+  tft.setFont(&lgfx::fonts::Font7);      // 48px 数码管风格
+  tft.setTextColor(gFg);
   tft.setCursor(8, 8);
   struct tm t;
   if (timeValid && getLocalTime(&t, 0)) {
@@ -278,8 +369,8 @@ void drawClock() {
     strftime(buf, sizeof(buf), "%H:%M", &t);
     tft.print(buf);
     tft.setFont(&lgfx::fonts::Font4);
-    tft.setTextColor(C_ACCENT, C_BG);
-    tft.setCursor(160, 32);
+    tft.setTextColor(gAcc);
+    tft.setCursor(160, 8);
     tft.printf("%02d", t.tm_sec);
     return;
   }
@@ -287,28 +378,30 @@ void drawClock() {
 }
 
 void drawDate() {
+  paintSkyRect(0, 64, 192, 28);          // 日期区补天空底
   struct tm t;
   if (!timeValid || !getLocalTime(&t, 0)) return;
   char d[16];
   strftime(d, sizeof(d), "%Y-%m-%d", &t);
-  const char* wk = "日一二三四五六";
+  const char* wk = "日一二三四五六";                    // tm_wday 0=周日, 每字 3 字节
   int off = (t.tm_wday % 7) * 3;
   char day[4];
-  memcpy(day, wk + off, 3);
+  memcpy(day, wk + off, 3);                            // 只取一个完整汉字
   day[3] = 0;
   char wd[12];
   snprintf(wd, sizeof(wd), "星期%s", day);
-  int x = drawCNText(tft, 8, 72, d, C_DIM, C_BG);
-  drawCNText(tft, x + 8, 72, wd, C_DIM, C_BG);
+  int x = drawCNTextT(tft, 8, 72, d, gFg);
+  drawCNTextT(tft, x + 8, 72, wd, gFg);
 }
 
 void drawStatus() {
-  tft.fillRect(0, 214, 320, 26, C_BG);
-  char buf[48];
   if (portalMode) {
+    tft.fillRect(0, 214, 320, 26, C_BG);
     drawCNText(tft, 8, 218, "手机连接热点后访问 192.168.4.1", C_WARN, C_BG);
     return;
   }
+  tft.fillRect(0, 214, 320, 26, gGround);
+  char buf[40];
   if (weatherReady && lastFetchT) {
     struct tm ft;
     localtime_r(&lastFetchT, &ft);
@@ -318,10 +411,10 @@ void drawStatus() {
   } else {
     snprintf(buf, sizeof(buf), "更新 --:-- (%s)", fetchErr[0] ? fetchErr : "等待");
   }
-  drawCNText(tft, 8, 218, buf, C_DIM, C_BG);
+  drawCNTextT(tft, 8, 218, buf, gFg);
   char s[24];
   snprintf(s, sizeof(s), "RSSI %d", WiFi.RSSI());
-  drawCNText(tft, 150, 218, s, C_DIM, C_BG);
+  drawCNTextT(tft, 150, 218, s, gFg);
 }
 
 void drawPortalMain() {
@@ -367,6 +460,198 @@ void redrawAll() {
   drawWeatherPanel();
   drawStatus();
   drawOled();
+}
+
+// ============ 场景引擎（分层：天空渐变/日月星/云/山丘/城市/地表/粒子）============
+// 全局数据与色表在文件前部；本区块为场景行为函数
+void applyPalette() {
+  switch (curScene) {
+    case SC_SUNNY:
+      skyTop = RGB565(58,144,222);  skyBot = RGB565(183,222,246);
+      gGround = RGB565(76,158,106); gHill = RGB565(52,124,84);
+      gCloud = RGB565(255,255,255); gCloudD = RGB565(226,238,248);
+      gSun = RGB565(255,205,66);    gCity = RGB565(70,96,120);
+      gWin = RGB565(255,196,74);    gRain = RGB565(170,190,205);
+      gFg = RGB565(18,40,66);       gAcc = RGB565(30,80,140);
+      break;
+    case SC_CLOUDY:
+      skyTop = RGB565(110,150,190); skyBot = RGB565(205,218,230);
+      gGround = RGB565(96,150,104); gHill = RGB565(70,120,90);
+      gCloud = RGB565(240,244,248); gCloudD = RGB565(214,226,236);
+      gSun = RGB565(255,210,90);    gCity = RGB565(64,88,110);
+      gWin = RGB565(255,196,74);    gRain = RGB565(150,168,184);
+      gFg = RGB565(18,40,66);       gAcc = RGB565(30,80,140);
+      break;
+    case SC_OVERCAST:
+      skyTop = RGB565(128,136,146); skyBot = RGB565(196,203,210);
+      gGround = RGB565(110,118,126); gHill = RGB565(88,96,104);
+      gCloud = RGB565(168,178,188); gCloudD = RGB565(148,158,168);
+      gSun = RGB565(255,210,90);    gCity = RGB565(58,68,80);
+      gWin = RGB565(255,196,74);    gRain = RGB565(140,156,170);
+      gFg = RGB565(26,34,44);       gAcc = RGB565(60,90,120);
+      break;
+    case SC_RAIN:
+      skyTop = RGB565(72,82,94);    skyBot = RGB565(72,82,94);
+      gGround = RGB565(52,60,68);   gHill = RGB565(40,48,56);
+      gCloud = RGB565(44,52,62);    gCloudD = RGB565(36,44,52);
+      gSun = RGB565(255,205,66);    gCity = RGB565(34,40,48);
+      gWin = RGB565(255,196,74);    gRain = RGB565(168,186,204);
+      gFg = RGB565(230,238,246);    gAcc = RGB565(120,180,220);
+      break;
+    case SC_SNOW:
+      skyTop = RGB565(130,144,160); skyBot = RGB565(130,144,160);
+      gGround = RGB565(190,196,204); gHill = RGB565(150,160,172);
+      gCloud = RGB565(220,226,232); gCloudD = RGB565(200,208,216);
+      gSun = RGB565(255,205,66);    gCity = RGB565(90,100,112);
+      gWin = RGB565(255,196,74);    gRain = RGB565(240,244,250);
+      gFg = RGB565(30,38,50);       gAcc = RGB565(70,100,140);
+      break;
+    case SC_NIGHT:
+      skyTop = RGB565(8,14,34);     skyBot = RGB565(24,38,70);
+      gGround = RGB565(14,20,30);   gHill = RGB565(10,14,22);
+      gCloud = RGB565(60,72,92);    gCloudD = RGB565(48,58,76);
+      gSun = RGB565(234,238,247);   gCity = RGB565(8,10,16);
+      gWin = RGB565(255,198,74);    gRain = RGB565(168,186,204);
+      gFg = RGB565(230,238,246);    gAcc = RGB565(120,180,220);
+      break;
+  }
+}
+
+void drawCloudS(LGFX_Sprite& g, int yoff, int x, int y, int rx, int ry, uint16_t c) {
+  g.fillEllipse(x, y - yoff, rx, ry, c);
+  g.fillEllipse(x - rx / 2, y - yoff - ry / 2, rx * 3 / 5, ry * 7 / 10, c);
+  g.fillEllipse(x + rx / 2, y - yoff - ry / 3, rx / 2, ry * 2 / 3, c);
+  g.fillRect(x - rx, y - yoff, rx * 2, ry / 2, c);
+}
+
+void drawSceneShapes(LGFX_Sprite& g, int yoff) {
+  // 地表与山丘（先画，云和天体在其上层）
+  g.fillCircle(55, 216 - yoff, 48, gHill);
+  g.fillCircle(150, 214 - yoff, 36, gHill);
+  // 城市
+  for (auto& b : buildings)
+    g.fillRect(b[0], 200 - b[2] - yoff, b[1], b[2], gCity);
+  if (curScene == SC_NIGHT) {   // 夜间点窗
+    for (auto& b : buildings)
+      for (int wy = 200 - b[2] + 5; wy < 196; wy += 8)
+        for (int wx = b[0] + 3; wx < b[0] + b[1] - 3; wx += 6)
+          if ((wx * 7 + wy * 13) % 5 < 2)
+            g.fillRect(wx, wy - yoff, 2, 3, gWin);
+  }
+  g.fillRect(0, 200 - yoff, 320, 40, gGround);
+  g.fillRect(0, 200 - yoff, 320, 3, gHill);
+  // 天体与云
+  switch (curScene) {
+    case SC_SUNNY:
+      g.fillCircle(172, 48 - yoff, 18, RGB565(255,226,140));
+      g.fillCircle(172, 48 - yoff, 13, gSun);
+      drawCloudS(g, yoff, 90 + (driftStep * 2 % 300) - 40, 105, 26, 11, gCloud);
+      break;
+    case SC_CLOUDY:
+      g.fillCircle(172, 48 - yoff, 16, RGB565(255,222,120));
+      g.fillCircle(172, 48 - yoff, 11, gSun);
+      drawCloudS(g, yoff, 70  + (driftStep * 2 % 300) - 40, 95,  30, 12, gCloud);
+      drawCloudS(g, yoff, 150 + (driftStep * 3 % 300) - 40, 125, 24, 10, gCloudD);
+      drawCloudS(g, yoff, 36  + (driftStep * 2 % 300) - 40, 148, 20, 9,  gCloudD);
+      break;
+    case SC_OVERCAST:
+      drawCloudS(g, yoff, 50  + (driftStep * 2 % 300) - 40, 70,  34, 13, gCloudD);
+      drawCloudS(g, yoff, 140 + (driftStep * 3 % 300) - 40, 95,  30, 12, gCloud);
+      drawCloudS(g, yoff, 90  + (driftStep * 2 % 300) - 40, 135, 28, 11, gCloudD);
+      drawCloudS(g, yoff, 180 + (driftStep * 2 % 300) - 40, 55,  26, 10, gCloud);
+      break;
+    case SC_RAIN:
+      drawCloudS(g, yoff, 80  + (driftStep * 2 % 300) - 40, 70,  34, 13, gCloudD);
+      drawCloudS(g, yoff, 160 + (driftStep * 3 % 300) - 40, 95,  28, 11, gCloud);
+      break;
+    case SC_SNOW:
+      drawCloudS(g, yoff, 90  + (driftStep * 2 % 300) - 40, 75,  32, 12, gCloud);
+      drawCloudS(g, yoff, 165 + (driftStep * 3 % 300) - 40, 100, 26, 10, gCloudD);
+      break;
+    case SC_NIGHT:
+      g.fillCircle(172, 48 - yoff, 14, gSun);
+      g.fillCircle(177, 44 - yoff, 12, skyColor(48));
+      for (int i = 0; i < 8; i++)
+        g.fillRect(stars[i][0], stars[i][1] - yoff, 2, 2,
+                   (i % 3) ? RGB565(200,216,255) : RGB565(110,130,170));
+      break;
+  }
+}
+
+void renderScene() {
+  if (!bandOK) return;
+  for (int y0 = 0; y0 < 240; y0 += 40) {
+    for (int i = 0; i < 40; i++) {
+      int y = y0 + i;
+      if (y >= 240) break;
+      band.fillRect(0, i, 320, 1, skyColor(y));
+    }
+    drawSceneShapes(band, y0);
+    band.pushSprite(0, y0);
+  }
+  redrawText();   // 场景重绘会盖掉文字，紧跟着补画
+}
+
+// 文字（时钟/日期/面板/状态）——在场景之上
+void redrawText() {
+  drawClock();
+  drawDate();
+  drawWeatherPanel();
+  drawStatus();
+}
+
+void updateScene(bool force) {
+  bool night = false;
+  struct tm t;
+  if (timeValid && getLocalTime(&t, 0)) night = (t.tm_hour >= 18 || t.tm_hour < 6);
+  Scene want = SC_OVERCAST;
+  if (night) want = SC_NIGHT;
+  else if (!weatherReady) want = SC_CLOUDY;
+  else if (strstr(wText, "雪")) want = SC_SNOW;
+  else if (strstr(wText, "雨")) want = SC_RAIN;
+  else if (strstr(wText, "云")) want = SC_CLOUDY;
+  else if (strstr(wText, "晴")) want = SC_SUNNY;
+  if (force || want != curScene) {
+    curScene = want;
+    applyPalette();
+    renderScene();
+  }
+}
+
+void precipInit() {
+  for (auto& d : drops) {
+    d.x = random(4, 186);
+    d.y = random(100, 150);
+    d.v = 6;
+  }
+}
+
+void precipTick() {   // 100ms 一次：雨/雪（活动区 y100-163，避开建筑与文字）
+  bool snow = (curScene == SC_SNOW);
+  dropTick++;
+  for (int i = 0; i < 14; i++) {
+    auto& d = drops[i];
+    tft.fillRect(d.x, d.y, snow ? 3 : 2, snow ? 3 : 7, skyColor(d.y));
+    d.y += d.v;
+    if (snow) d.x += (dropTick / 3 + i) % 3 - 1;   // 雪花横向摆动
+    if (d.x < 2) d.x = 2;
+    if (d.x > 186) d.x = 186;
+    if (d.y > 156) {
+      d.x = random(4, 186);
+      d.y = 112;
+      d.v = snow ? random(2, 4) : random(6, 10);
+    }
+    tft.fillRect(d.x, d.y, snow ? 3 : 2, snow ? 3 : 7, gRain);
+  }
+}
+
+void starTwinkle() {
+  static int tw = 0;
+  tw++;
+  for (int i = 0; i < 8; i++) {
+    uint16_t c = ((tw + i) % 4) ? RGB565(200,216,255) : RGB565(80,100,140);
+    tft.fillRect(stars[i][0], stars[i][1], 2, 2, c);
+  }
 }
 
 // ============ WiFi 连接与配网门户 ============
@@ -608,6 +893,9 @@ void setup() {
   loadConfig();
   ledcAttach(18, 5000, 8);   // BLK 背光 PWM 5kHz 8bit
   applyBrightness();
+  bandOK = (band.createSprite(320, 40) != nullptr);   // 场景带缓冲 25.6KB
+  randomSeed(esp_random());
+  precipInit();
 
   setupServerRoutes();
   server.begin();
@@ -617,9 +905,7 @@ void setup() {
     wifiReady = true;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
     onWifiReady();
-    tft.fillScreen(C_BG);
-    tft.fillRect(192, 0, 2, 192, C_DIM);
-    redrawAll();
+    updateScene(true);     // 渲染场景底图（内含文字补画）
     fetchWeather();
     drawWeatherPanel();
     drawStatus();
@@ -638,6 +924,7 @@ void loop() {
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
+    updateScene(false);          // 天气文字/昼夜切换 → 场景联动
     struct tm t;
     if (getLocalTime(&t, 0)) {
       if (!timeValid) { timeValid = true; uiDirty = true; }  // 首次同步成功，整屏补日期
@@ -664,11 +951,29 @@ void loop() {
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
   }
 
+  // 云漂移：每 2s 整场重绘（renderScene 内含文字补画）
+  static uint32_t lastDrift = 0;
+  if (!portalMode && bandOK && millis() - lastDrift >= 2000) {
+    lastDrift = millis();
+    if (curScene != SC_NIGHT) { driftStep++; renderScene(); }
+  }
+  // 雨雪粒子 100ms
+  static uint32_t lastPrecip = 0;
+  if (!portalMode && (curScene == SC_RAIN || curScene == SC_SNOW) && millis() - lastPrecip >= 100) {
+    lastPrecip = millis();
+    precipTick();
+  }
+  // 星星闪烁 900ms
+  static uint32_t lastStar = 0;
+  if (!portalMode && curScene == SC_NIGHT && millis() - lastStar >= 900) {
+    lastStar = millis();
+    starTwinkle();
+  }
+
   if (uiDirty && !portalMode) {
     uiDirty = false;
-    tft.fillScreen(C_BG);              // 全量重绘（可能刚从配网页面切回）
-    tft.fillRect(192, 0, 2, 192, C_DIM);
-    redrawAll();
+    updateScene(true);                 // 全量重绘（可能刚从配网页面切回）
+    drawOled();
   }
   delay(50);
 }

@@ -61,8 +61,8 @@ public:
     auto cfg = _bus.config();
     cfg.i2c_port   = 0;
     cfg.i2c_addr   = 0x3C;
-    cfg.freq_write = 400000;
-    cfg.freq_read  = 400000;
+    cfg.freq_write = 100000;   // 400kHz 边缘失联，降速求稳
+    cfg.freq_read  = 100000;
     cfg.pin_sda    = 5;
     cfg.pin_scl    = 6;
     _bus.config(cfg);
@@ -83,7 +83,9 @@ void setup() {
   Serial.begin(115200);
 
   // 板载 OLED：验证 I2C 通路 + 板子本身是活的
-  oled.init();
+  bool ok = oled.init();
+  Serial.printf("OLED init: %s\n", ok ? "OK" : "FAIL");
+  oled.writeCommand(0xA1);   // 段重映射：纠正板载 OLED 左右镜像
   oled.clear();
   oled.setTextColor(TFT_WHITE, TFT_BLACK);
   oled.setCursor(0, 0);
