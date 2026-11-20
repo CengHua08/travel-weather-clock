@@ -1,23 +1,27 @@
-//  旅行天气时钟 —— P0 阶段：WiFi + NTP 时钟 + 心知天气 + 双屏显示
+//  旅行天气时钟 —— P0 完整版
+// WiFi(NVS持久化+AP配网门户) + NTP + 心知天气 + IP自动定位 + WebServer控制页 + LEDC背光调光
 // 板卡: 天问 twen51 ESP32C3-Pro | 大屏 2.4" ST7789 SPI | 板载 OLED 状态屏
-// 传感器接入后补 SHT35/BH1750 与场景引擎
 //
 // 大屏接线: SCLK=0 MOSI=1 CS=3 DC=4 RES=10 BLK=18 VCC=3V3
 // I2C(板载OLED): SDA=5 SCL=6
+// 分区方案必须 Huge APP (3MB)
 
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
 #include <time.h>
 #include <LovyanGFX.hpp>
 #include "font_cn16.h"
 
-// ============ 需要填写的信息 ============
-const char* WIFI_SSID = "test";
-const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
-const char* API_KEY   = "YOUR_SENIVERSE_KEY";
-const char* CITY      = "湘潭";            // 城市名（中文字模需包含其汉字，见 gen_font_cn16.py）
+// ============ 首次开机默认值（之后以 NVS 保存的为准）============
+const char* DEF_SSID  = "test";
+const char* DEF_PASS  = "YOUR_WIFI_PASSWORD";
+const char* DEF_CITY  = "湘潭";
+const char* API_KEY   = "YOUR_SENIVERSE_KEY";   // 心知天气
 
 // ============ 显示对象 ============
 class LGFX : public lgfx::LGFX_Device {
@@ -66,23 +70,60 @@ public:
 LGFX tft;
 LGFX_OLED oled;
 
-// ============ 颜色 ============
-#define C_BG     0x1063   // 深夜蓝
-#define C_FG     0xFFFF   // 白
-#define C_DIM    0x7BCF   // 灰蓝
-#define C_ACCENT 0x05DF   // 青绿
-#define C_WARN   0xFD20   // 橙
+// ============ 全局状态 ============
+#define C_BG     0x1063
+#define C_FG     0xFFFF
+#define C_DIM    0x7BCF
+#define C_ACCENT 0x05DF
+#define C_WARN   0xFD20
 
-// ============ 天气数据 ============
-char  wText[24]  = "--";
-int   wTemp      = 0;
-int   wCode      = 0;
-char  wCity[24]  = "湘潭";
+Preferences prefs;
+WebServer server(80);
+DNSServer dns;
+
+char    cfgSsid[33]  = "test";
+char    cfgPass[64]  = "YOUR_WIFI_PASSWORD";
+char    cfgCity[24]  = "湘潭";
+uint8_t cfgBright    = 80;          // 0-100
+bool    portalMode   = false;
+bool    wifiReady    = false;
+bool    timeValid    = false;
+bool    uiDirty      = true;
+bool    pendingRefetch = false;
+
+char  wText[24] = "--";
+int   wTemp = 0, wCode = 0;
+char  wCity[24] = "湘潭";
 bool  weatherReady = false;
-bool  wifiReady  = false;
 uint32_t lastFetchMs = 0, lastFetchTryMs = 0;
 time_t lastFetchT = 0;
 char  fetchErr[16] = "";
+
+// ============ 配置存取（NVS）============
+void loadConfig() {
+  prefs.begin("wclock", true);
+  prefs.getString("ssid", cfgSsid, sizeof(cfgSsid));
+  prefs.getString("pass", cfgPass, sizeof(cfgPass));
+  prefs.getString("city", cfgCity, sizeof(cfgCity));
+  cfgBright = prefs.getUChar("bright", 80);
+  prefs.end();
+  if (!cfgSsid[0])  snprintf(cfgSsid, sizeof(cfgSsid), "%s", DEF_SSID);
+  if (!cfgPass[0])  snprintf(cfgPass, sizeof(cfgPass), "%s", DEF_PASS);
+  if (!cfgCity[0])  snprintf(cfgCity, sizeof(cfgCity), "%s", DEF_CITY);
+}
+void saveConfig() {
+  prefs.begin("wclock", false);
+  prefs.putString("ssid", cfgSsid);
+  prefs.putString("pass", cfgPass);
+  prefs.putString("city", cfgCity);
+  prefs.putUChar("bright", cfgBright);
+  prefs.end();
+}
+
+void applyBrightness() {
+  uint8_t duty = cfgBright * 255 / 100;   // Q2 低边驱动：duty 越大越亮
+  ledcWrite(18, duty);
+}
 
 // ============ 中文文本绘制（ASCII+字模混合，通用绘制目标）============
 // 字模表按码点升序排列（全 3 字节 UTF-8，字节序=码点序），二分查找
@@ -103,7 +144,7 @@ int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
   g.setFont(&lgfx::fonts::Font2);
   while (*s) {
     uint8_t c = (uint8_t)*s;
-    if (c < 0x80) {                       // ASCII 走内置字体
+    if (c < 0x80) {
       char t[2] = { (char)c, 0 };
       g.setTextColor(fg, bg);
       g.setCursor(x, y);
@@ -112,10 +153,10 @@ int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
       s++;
       continue;
     }
-    char ch[4]; int n = (c & 0xE0) == 0xC0 ? 2 : 3;   // UTF-8 2/3 字节
+    char ch[4]; int n = (c & 0xE0) == 0xC0 ? 2 : 3;
     int got = 0;
     for (int i = 0; i < n && *s; i++) { ch[i] = *s++; got++; }
-    if (got < n) break;                                // 尾部残缺字符直接结束
+    if (got < n) break;
     ch[n] = 0;
     const CnGlyph* gl = findGlyph(ch);
     if (gl) {
@@ -125,7 +166,7 @@ int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
       }
       g.pushImage(x, y, 16, 16, buf);
     } else {
-      g.drawRect(x, y, 16, 16, fg);       // 缺字兜底：空心框
+      g.drawRect(x, y, 16, 16, fg);
     }
     x += 16;
   }
@@ -146,15 +187,10 @@ String urlEncode(const char* s) {
 // ============ 天气获取 ============
 bool fetchWeather() {
   lastFetchTryMs = millis();
-  if (strlen(API_KEY) < 16 || strstr(API_KEY, "key")) {
-    strcpy(fetchErr, "API未配置");
-    weatherReady = false;
-    return false;
-  }
   WiFiClientSecure sec; sec.setInsecure();
   HTTPClient http;
   String url = String("https://api.seniverse.com/v3/weather/now.json?key=") + API_KEY +
-               "&location=" + urlEncode(CITY) + "&language=zh-Hans&unit=c";
+               "&location=" + urlEncode(cfgCity) + "&language=zh-Hans&unit=c";
   if (!http.begin(sec, url)) { strcpy(fetchErr, "连接失败"); return false; }
   http.setTimeout(10000);
   bool ok = false;
@@ -167,8 +203,7 @@ bool fetchWeather() {
         strncpy(wText, vt.as<const char*>(), sizeof(wText) - 1);
         wTemp = doc["results"][0]["now"]["temperature"].as<int>();
         wCode = doc["results"][0]["now"]["code"].as<int>();
-        JsonVariant vl = doc["results"][0]["location"]["name"];
-        strncpy(wCity, vl.isNull() ? CITY : vl.as<const char*>(), sizeof(wCity) - 1);
+        strncpy(wCity, cfgCity, sizeof(wCity) - 1);
         weatherReady = true; fetchErr[0] = 0;
         lastFetchMs = millis();
         time(&lastFetchT);
@@ -184,9 +219,41 @@ bool fetchWeather() {
   return ok;
 }
 
+// ============ IP 自动定位（ip-api.com 中文城市名）============
+bool autoLocate() {
+  HTTPClient http;
+  http.begin("http://ip-api.com/json/?lang=zh-CN");
+  http.setTimeout(8000);
+  bool ok = false;
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString().c_str())) {
+      JsonVariant vc = doc["city"];
+      if (!vc.isNull()) {
+        const char* city = vc.as<const char*>();
+        if (city[0] && strlen(city) <= 20) {
+          snprintf(cfgCity, sizeof(cfgCity), "%s", city);
+          snprintf(wCity, sizeof(wCity), "%s", city);
+          saveConfig();
+          ok = true;
+          Serial.printf("定位成功: %s\n", city);
+        }
+      }
+    }
+  }
+  http.end();
+  Serial.printf("定位 %s HTTP%d\n", ok ? "OK" : "失败", code);
+  return ok;
+}
+
 // ============ 大屏布局 ============
 void drawWeatherPanel() {
   tft.fillRect(196, 0, 124, 192, C_BG);
+  if (portalMode) {
+    drawCNText(tft, 204, 10, "配网模式", C_WARN, C_BG);
+    return;
+  }
   drawCNText(tft, 204, 10, wCity, C_DIM, C_BG);
   drawCNText(tft, 204, 34, wText, C_FG, C_BG);
   if (weatherReady) {
@@ -201,26 +268,33 @@ void drawWeatherPanel() {
   }
 }
 
-void drawClock(const struct tm& t) {
-  char buf[8];
-  strftime(buf, sizeof(buf), "%H:%M", &t);
-  tft.setFont(&lgfx::fonts::Font7);                         // 48px 数码管风格
+void drawClock() {
+  tft.setFont(&lgfx::fonts::Font7);
   tft.setTextColor(C_FG, C_BG);
   tft.setCursor(8, 8);
-  tft.print(buf);
-  tft.setFont(&lgfx::fonts::Font4);
-  tft.setTextColor(C_ACCENT, C_BG);
-  tft.setCursor(160, 32);
-  tft.printf("%02d", t.tm_sec);
+  struct tm t;
+  if (timeValid && getLocalTime(&t, 0)) {
+    char buf[8];
+    strftime(buf, sizeof(buf), "%H:%M", &t);
+    tft.print(buf);
+    tft.setFont(&lgfx::fonts::Font4);
+    tft.setTextColor(C_ACCENT, C_BG);
+    tft.setCursor(160, 32);
+    tft.printf("%02d", t.tm_sec);
+    return;
+  }
+  tft.print("--:--");
 }
 
-void drawDate(const struct tm& t) {
+void drawDate() {
+  struct tm t;
+  if (!timeValid || !getLocalTime(&t, 0)) return;
   char d[16];
   strftime(d, sizeof(d), "%Y-%m-%d", &t);
-  const char* wk = "日一二三四五六";                    // tm_wday 0=周日, 每字 3 字节
+  const char* wk = "日一二三四五六";
   int off = (t.tm_wday % 7) * 3;
   char day[4];
-  memcpy(day, wk + off, 3);                            // 只取一个完整汉字
+  memcpy(day, wk + off, 3);
   day[3] = 0;
   char wd[12];
   snprintf(wd, sizeof(wd), "星期%s", day);
@@ -230,7 +304,11 @@ void drawDate(const struct tm& t) {
 
 void drawStatus() {
   tft.fillRect(0, 214, 320, 26, C_BG);
-  char buf[40];
+  char buf[48];
+  if (portalMode) {
+    drawCNText(tft, 8, 218, "手机连接热点后访问 192.168.4.1", C_WARN, C_BG);
+    return;
+  }
   if (weatherReady && lastFetchT) {
     struct tm ft;
     localtime_r(&lastFetchT, &ft);
@@ -246,10 +324,29 @@ void drawStatus() {
   drawCNText(tft, 150, 218, s, C_DIM, C_BG);
 }
 
-// ============ OLED 状态屏 ============
+void drawPortalMain() {
+  tft.fillScreen(C_BG);
+  drawCNText(tft, 8, 8, "配网模式", C_WARN, C_BG);
+  drawCNText(tft, 8, 48, "1.手机WiFi连接热点:", C_FG, C_BG);
+  String ap = WiFi.softAPSSID();
+  drawCNText(tft, 8, 76, ap.c_str(), C_ACCENT, C_BG);
+  drawCNText(tft, 8, 104, "2.密码 12345678", C_FG, C_BG);
+  drawCNText(tft, 8, 132, "3.浏览器访问:", C_FG, C_BG);
+  drawCNText(tft, 8, 160, "http://192.168.4.1", C_ACCENT, C_BG);
+  drawCNText(tft, 8, 196, "配置成功将自动联网", C_DIM, C_BG);
+}
+
 void drawOled() {
   oled.clear();
   char b[48];
+  if (portalMode) {
+    snprintf(b, sizeof(b), "AP %s", WiFi.softAPSSID().c_str());
+    drawCNText(oled, 0, 0, b, TFT_WHITE, TFT_BLACK);
+    drawCNText(oled, 0, 16, "pass 12345678", TFT_WHITE, TFT_BLACK);
+    drawCNText(oled, 0, 32, "http://192.168.4.1", TFT_WHITE, TFT_BLACK);
+    drawCNText(oled, 0, 48, "配网模式 等待手机", TFT_WHITE, TFT_BLACK);
+    return;
+  }
   snprintf(b, sizeof(b), "IP %s", wifiReady ? WiFi.localIP().toString().c_str() : "----");
   drawCNText(oled, 0, 0, b, TFT_WHITE, TFT_BLACK);
   snprintf(b, sizeof(b), "RSSI %d dBm", WiFi.RSSI());
@@ -259,16 +356,242 @@ void drawOled() {
            (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60),
            (unsigned long)(ESP.getFreeHeap() / 1024));
   drawCNText(oled, 0, 32, b, TFT_WHITE, TFT_BLACK);
-  char wt[28];
-  snprintf(wt, sizeof(wt), "天气 %s %dC", weatherReady ? wText : "--", weatherReady ? wTemp : 0);
-  drawCNText(oled, 0, 48, wt, TFT_WHITE, TFT_BLACK);
+  snprintf(b, sizeof(b), "天气 %s %dC %s", weatherReady ? wText : "--",
+           weatherReady ? wTemp : 0, portalMode ? "AP" : (wifiReady ? "" : "off"));
+  drawCNText(oled, 0, 48, b, TFT_WHITE, TFT_BLACK);
+}
+
+void redrawAll() {
+  drawClock();
+  drawDate();
+  drawWeatherPanel();
+  drawStatus();
+  drawOled();
+}
+
+// ============ WiFi 连接与配网门户 ============
+bool tryConnect(uint32_t ms) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(cfgSsid, cfgPass);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) delay(100);
+  wifiReady = (WiFi.status() == WL_CONNECTED);
+  return wifiReady;
+}
+
+void startPortal() {
+  portalMode = true;
+  wifiReady = false;        // STA 已断开，状态归零
+  uiDirty = true;
+  uint64_t m = ESP.getEfuseMac();
+  char apName[40];
+  snprintf(apName, sizeof(apName), "WeatherClock-%04X", (uint16_t)(m >> 24));
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect();
+  WiFi.softAP(apName, "12345678");
+  dns.start(53, "*", WiFi.softAPIP());
+  Serial.printf("配网热点: %s pass=12345678 ip=%s\n",
+                apName, WiFi.softAPIP().toString().c_str());
+  drawPortalMain();
+  drawOled();
+}
+
+void exitPortal() {
+  portalMode = false;
+  dns.stop();
+  WiFi.mode(WIFI_STA);
+  uiDirty = true;
+}
+
+void onWifiReady() {
+  configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
+  struct tm t;
+  timeValid = getLocalTime(&t, 10000);
+  if (!timeValid) Serial.println("NTP 同步失败");
+  pendingRefetch = true;
+  uiDirty = true;
+}
+
+// ============ WebServer ============
+const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>旅行天气时钟</title><style>
+body{background:#101828;color:#e8eef7;font-family:system-ui;max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:20px}h2{font-size:15px;color:#8fb8e8;margin:18px 0 8px}
+.card{background:#1b2536;border-radius:12px;padding:12px;margin:8px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.k{color:#7fa0c4;font-size:12px}.v{font-size:16px;font-weight:600}
+input{background:#0d1420;color:#e8eef7;border:1px solid #33415e;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin:4px 0}
+button{background:#2d7dd2;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 2px;font-size:14px}
+button.gray{background:#3a4a63}button.orange{background:#c25e1e}
+.row{display:flex;gap:6px;align-items:center}#br{flex:1}
+small{color:#5e7397}
+</style></head><body>
+<h1>⏰ 旅行天气时钟</h1>
+<div class="card"><div class="grid">
+<div><div class="k">城市</div><div class="v" id="city">-</div></div>
+<div><div class="k">天气</div><div class="v" id="weather">-</div></div>
+<div><div class="k">信号</div><div class="v" id="rssi">-</div></div>
+<div><div class="k">内存</div><div class="v" id="heap">-</div></div>
+<div><div class="k">运行</div><div class="v" id="up">-</div></div>
+<div><div class="k">IP</div><div class="v" id="ip">-</div></div>
+</div><small id="mode"></small></div>
+
+<h2>城市设置</h2>
+<div class="card"><input id="cityIn" placeholder="城市名（中文）">
+<button onclick="setCity()">保存城市</button>
+<button class="orange" onclick="locate()">自动定位</button></div>
+
+<h2>背光亮度</h2>
+<div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
+<span id="brv"></span><button onclick="setBright()">应用</button></div></div>
+
+<h2>WiFi 配置（换环境用）</h2>
+<div class="card">
+<button class="gray" onclick="scan()">扫描周边WiFi</button>
+<input id="ssid" placeholder="WiFi名称" list="ssids"><datalist id="ssids"></datalist>
+<input id="pass" type="password" placeholder="WiFi密码">
+<button onclick="setWifi()">连接并保存</button>
+<small>保存后设备自动重启连接新WiFi</small></div>
+
+<h2>其他</h2>
+<div class="card"><button class="gray" onclick="portal()">进入配网模式(断开WiFi开热点)</button>
+<button class="gray" onclick="reboot()">重启设备</button></div>
+
+<script>
+const $=id=>document.getElementById(id);
+async function st(){try{const r=await fetch('/api/status');const d=await r.json();
+$('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
+$('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
+$('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
+$('cityIn').value=d.city||'';$('mode').textContent=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');}catch(e){}}
+async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value});alert(r.ok?'已保存，正在刷新天气':'失败: '+(r.msg||''));st()}
+async function locate(){const r=await post('/api/locate',{});alert(r.ok?'定位到: '+r.city:'定位失败'+(r.msg?': '+r.msg:''));st()}
+async function setBright(){$('brv').textContent=$('br').value+'%';await post('/api/bright',{v:$('br').value})}
+async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
+const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
+alert(r.ok?'已连接 '+r.ip:'连接失败'+(r.msg?': '+r.msg:'，请检查名称密码后重试'));st()}
+async function scan(){const r=await fetch('/api/scan');const d=await r.json();
+$('ssids').innerHTML=d.map(s=>`<option value="${s.s}">${s.s} (${s.q})</option>`).join('');
+alert('扫描到 '+d.length+' 个WiFi，WiFi名称输入框下拉可选')}
+async function portal(){if(confirm('将断开当前WiFi并开启配网热点，继续？')){await post('/api/portal',{});location.href='http://192.168.4.1/'}}
+async function reboot(){if(confirm('重启设备？')){await post('/api/reboot',{})}}
+$('br').addEventListener('input',()=>{$('brv').textContent=$('br').value+'%'});
+st();setInterval(st,3000);
+</script></body></html>)rawliteral";
+
+void setupServerRoutes() {
+  server.on("/", HTTP_GET, [] { server.send(200, "text/html", INDEX_HTML); });
+
+  server.on("/api/status", HTTP_GET, [] {
+    JsonDocument doc;
+    doc["mode"]   = portalMode ? "ap" : "sta";
+    doc["online"] = wifiReady;
+    doc["city"]   = cfgCity;
+    doc["weather"] = weatherReady ? wText : "--";
+    doc["temp"]   = weatherReady ? wTemp : -99;
+    doc["bright"] = cfgBright;
+    doc["rssi"]   = WiFi.RSSI();
+    doc["ip"]     = portalMode ? WiFi.softAPIP().toString()
+                               : (wifiReady ? WiFi.localIP().toString() : "-");
+    doc["heap"]   = ESP.getFreeHeap() / 1024;
+    uint32_t up = millis() / 1000;
+    char ub[12];
+    snprintf(ub, sizeof(ub), "%02lu:%02lu:%02lu",
+             (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
+    doc["up"] = ub;
+    if (weatherReady && lastFetchT) {
+      struct tm ft; localtime_r(&lastFetchT, &ft);
+      char fb[8]; strftime(fb, sizeof(fb), "%H:%M", &ft);
+      doc["lastUp"] = fb;
+    } else doc["lastUp"] = "--";
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/city", HTTP_POST, [] {
+    String c = server.arg("city");
+    c.trim();
+    if (!c.length() || c.length() > 20) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"城市名为1-7个汉字\"}"); return; }
+    snprintf(cfgCity, sizeof(cfgCity), "%s", c.c_str());
+    saveConfig();
+    pendingRefetch = true;
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+
+  server.on("/api/bright", HTTP_POST, [] {
+    int v = server.arg("v").toInt();
+    if (v < 0 || v > 100) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"0-100\"}"); return; }
+    cfgBright = v;
+    saveConfig();
+    applyBrightness();
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+
+  server.on("/api/wifi", HTTP_POST, [] {
+    String s = server.arg("ssid"), p = server.arg("pass");
+    s.trim();
+    if (!s.length() || s.length() > 32) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"WiFi名称不合法\"}"); return; }
+    snprintf(cfgSsid, sizeof(cfgSsid), "%s", s.c_str());
+    snprintf(cfgPass, sizeof(cfgPass), "%s", p.c_str());
+    saveConfig();
+    server.send(200, "application/json", "{\"ok\":1,\"msg\":\"正在连接\"}");
+    if (tryConnect(15000)) {
+      if (portalMode) exitPortal();
+      onWifiReady();
+      Serial.printf("WiFi已切换: %s\n", cfgSsid);
+    } else {
+      Serial.printf("WiFi连接失败: %s\n", cfgSsid);
+    }
+  });
+
+  server.on("/api/scan", HTTP_GET, [] {
+    JsonDocument doc;
+    if (!portalMode) { doc.to<JsonArray>(); String out; serializeJson(doc, out); server.send(200, "application/json", out); return; }
+    int n = WiFi.scanNetworks();
+    JsonArray arr = doc.to<JsonArray>();
+    for (int i = 0; i < n && i < 15; i++) {
+      JsonObject o = arr.add<JsonObject>();
+      o["s"] = WiFi.SSID(i);
+      o["q"] = WiFi.RSSI(i);
+    }
+    WiFi.scanDelete();
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/locate", HTTP_POST, [] {
+    if (!wifiReady || portalMode) { server.send(400, "application/json", "{\"ok\":0,\"msg\":\"无网络，先连接WiFi\"}"); return; }
+    bool ok = autoLocate();
+    pendingRefetch = ok;
+    String r = ok ? String("{\"ok\":1,\"city\":\"") + cfgCity + "\"}"
+                  : "{\"ok\":0,\"msg\":\"定位失败，稍后重试\"}";
+    server.send(200, "application/json", r);
+  });
+
+  server.on("/api/portal", HTTP_POST, [] {
+    startPortal();
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+
+  server.on("/api/reboot", HTTP_POST, [] {
+    server.send(200, "application/json", "{\"ok\":1}");
+    delay(300);
+    ESP.restart();
+  });
+
+  server.onNotFound([] {
+    if (portalMode) {
+      server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+      server.send(302, "text/plain", "");
+    } else server.send(404, "text/plain", "not found");
+  });
 }
 
 // ============ 初始化 ============
 void setup() {
   Serial.begin(115200);
-  pinMode(18, OUTPUT);
-  digitalWrite(18, HIGH);
 
   tft.init();
   tft.setRotation(1);
@@ -276,64 +599,76 @@ void setup() {
   drawCNText(tft, 100, 100, "启动中", C_FG, C_BG);
 
   oled.init();
-  // 板载 OLED 左右镜像的根源：LovyanGFX 初始化发 0xA0（段重映射=正常），
-  // 此模块需要 0xA1（列反转）。setRotation 只能整体翻转（128x64 非正方形无纯镜像档位）
-  oled.writeCommand(0xA1);
+  oled.writeCommand(0xA1);   // 段重映射，纠正板载 OLED 左右镜像
   oled.clear();
   oled.setFont(&lgfx::fonts::Font2);
   oled.setCursor(0, 0);
   oled.print("TWEN51 booting...");
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  WiFi.setAutoReconnect(true);
+  loadConfig();
+  ledcAttach(18, 5000, 8);   // BLK 背光 PWM 5kHz 8bit
+  applyBrightness();
+
+  setupServerRoutes();
+  server.begin();
+
   uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(200);
-  wifiReady = (WiFi.status() == WL_CONNECTED);
-  Serial.printf("WiFi: %s IP=%s\n", wifiReady ? "OK" : "FAIL",
-                wifiReady ? WiFi.localIP().toString().c_str() : "-");
-
-  // NTP + 上海时区（configTzTime 内部自带 TZ 设置，不会被覆盖）
-  configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
-  struct tm t;
-  bool timeOk = getLocalTime(&t, 10000);
-  if (!timeOk) Serial.println("NTP 同步失败");
-
-  tft.fillScreen(C_BG);
-  tft.fillRect(192, 0, 2, 192, C_DIM);   // 分隔线
-  drawClock(t);
-  drawDate(t);
-  drawWeatherPanel();
-  drawStatus();
-  fetchWeather();
-  drawWeatherPanel();
-  drawStatus();
-  drawOled();
+  if (tryConnect(12000)) {
+    wifiReady = true;
+    Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
+    onWifiReady();
+    tft.fillScreen(C_BG);
+    tft.fillRect(192, 0, 2, 192, C_DIM);
+    redrawAll();
+    fetchWeather();
+    drawWeatherPanel();
+    drawStatus();
+    drawOled();
+    pendingRefetch = false;   // setup 已直接拉取，避免 loop 再补一次重复请求
+  } else {
+    Serial.println("WiFi: FAIL, 进入配网模式");
+    startPortal();
+  }
 }
 
 void loop() {
-  static int lastSec = -1;
-  struct tm t;
-  if (getLocalTime(&t, 0)) {
-    if (t.tm_sec != lastSec) {
-      lastSec = t.tm_sec;
-      drawClock(t);
-      drawOled();
-      if (t.tm_sec == 0) {                // 每分钟重绘日期与状态
-        drawDate(t);
-        drawStatus();
-      }
-      if (t.tm_min == 0 && t.tm_sec == 0) {  // 每小时重新校时
-        configTzTime("CST-8", "ntp.aliyun.com");
+  if (portalMode) dns.processNextRequest();
+  server.handleClient();
+
+  static uint32_t lastTick = 0;
+  if (millis() - lastTick >= 1000) {
+    lastTick = millis();
+    struct tm t;
+    if (getLocalTime(&t, 0)) {
+      if (!timeValid) { timeValid = true; uiDirty = true; }  // 首次同步成功，整屏补日期
+      static int lastSec = -1;
+      if (t.tm_sec != lastSec) {
+        lastSec = t.tm_sec;
+        if (!portalMode) {
+          drawClock();
+          if (t.tm_sec == 0) { drawDate(); drawStatus(); }
+          if (t.tm_min == 0 && t.tm_sec == 0) configTzTime("CST-8", "ntp.aliyun.com");
+        }
       }
     }
+    drawOled();   // 每 1s 刷新状态屏（配网/离线模式也要刷）
   }
-  // 每 10 分钟刷新天气；未配置/失败则 30 秒后重试
-  if (millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
-    if (fetchWeather() && lastSec >= 0) {
-      drawWeatherPanel();
-      drawStatus();
-    }
+
+  if (pendingRefetch && wifiReady && !portalMode) {
+    pendingRefetch = false;
+    if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
+  }
+
+  // 每 10 分钟刷新天气；失败 30 秒重试
+  if (wifiReady && !portalMode && millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
+    if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
+  }
+
+  if (uiDirty && !portalMode) {
+    uiDirty = false;
+    tft.fillScreen(C_BG);              // 全量重绘（可能刚从配网页面切回）
+    tft.fillRect(192, 0, 2, 192, C_DIM);
+    redrawAll();
   }
   delay(50);
 }
