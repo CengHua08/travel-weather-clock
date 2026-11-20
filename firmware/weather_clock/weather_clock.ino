@@ -661,11 +661,30 @@ void starTwinkle() {
 }
 
 // ============ WiFi 连接与配网门户 ============
-bool tryConnect(uint32_t ms) {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(cfgSsid, cfgPass);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) delay(100);
+bool tryConnect(uint32_t ms, bool keepAP) {
+  WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
+  int n = WiFi.scanNetworks();           // 定位目标 AP（双频同名时取最强 BSSID）
+  int best = -1;
+  for (int i = 0; i < n; i++)
+    if (WiFi.SSID(i) == cfgSsid && (best < 0 || (int)WiFi.RSSI(i) > (int)WiFi.RSSI(best))) best = i;
+  if (best >= 0) {
+    Serial.printf("目标AP: %s ch=%d rssi=%d\n",
+                  WiFi.SSID(best).c_str(), WiFi.channel(best), WiFi.RSSI(best));
+    WiFi.begin(cfgSsid, cfgPass, WiFi.channel(best), WiFi.BSSID(best));
+  } else {
+    Serial.printf("扫描未发现 %s（共 %d 个网络），盲连\n", cfgSsid, n);
+    WiFi.begin(cfgSsid, cfgPass);
+  }
+  WiFi.scanDelete();
+  uint32_t t0 = millis(), lastPrint = 0;
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) {
+    if (millis() - lastPrint >= 2000) {
+      lastPrint = millis();
+      Serial.printf("[连接中 status=%d %ds]\n", WiFi.status(), (unsigned long)((millis() - t0) / 1000));
+    }
+    delay(200);
+  }
   wifiReady = (WiFi.status() == WL_CONNECTED);
   return wifiReady;
 }
@@ -749,7 +768,8 @@ small{color:#5e7397}
 <h2>WiFi 配置（换环境用）</h2>
 <div class="card">
 <button class="gray" onclick="scan()">扫描周边WiFi</button>
-<input id="ssid" placeholder="WiFi名称" list="ssids"><datalist id="ssids"></datalist>
+<select id="ssidSel" style="width:100%"><option value="">— 点上方扫描后在此选择 —</option></select>
+<input id="ssid" placeholder="WiFi名称（也可手动输入）">
 <input id="pass" type="password" placeholder="WiFi密码">
 <button onclick="setWifi()">连接并保存</button>
 <small>保存后设备自动重启连接新WiFi</small></div>
@@ -773,11 +793,11 @@ async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称')
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
 alert(r.ok?'已连接 '+r.ip:'连接失败'+(r.msg?': '+r.msg:'，请检查名称密码后重试'));st()}
 async function scan(){const r=await fetch('/api/scan');const d=await r.json();
-$('ssids').innerHTML=d.map(s=>`<option value="${s.s}">${s.s} (${s.q})</option>`).join('');
-alert('扫描到 '+d.length+' 个WiFi，WiFi名称输入框下拉可选')}
+$('ssidSel').innerHTML='<option value="">— 共 '+d.length+' 个，点选 —</option>'+d.map(s=>`<option value="${s.s}">${s.s} (${s.q}dBm)</option>`).join('')}
 async function portal(){if(confirm('将断开当前WiFi并开启配网热点，继续？')){await post('/api/portal',{});location.href='http://192.168.4.1/'}}
 async function reboot(){if(confirm('重启设备？')){await post('/api/reboot',{})}}
 $('br').addEventListener('input',()=>{$('brv').textContent=$('br').value+'%'});
+$('ssidSel').addEventListener('change',()=>{$('ssid').value=$('ssidSel').value});
 st();setInterval(st,3000);
 </script></body></html>)rawliteral";
 
@@ -839,15 +859,14 @@ void setupServerRoutes() {
     snprintf(cfgSsid, sizeof(cfgSsid), "%s", s.c_str());
     snprintf(cfgPass, sizeof(cfgPass), "%s", p.c_str());
     saveConfig();
-    server.send(200, "application/json", "{\"ok\":1,\"msg\":\"正在连接\"}");
-    if (tryConnect(15000)) {
-      if (portalMode) exitPortal();
-      server.begin();      // 网络接口就绪后重新监听
-      onWifiReady();
-      Serial.printf("WiFi已切换: %s\n", cfgSsid);
-    } else {
-      Serial.printf("WiFi连接失败: %s\n", cfgSsid);
-    }
+    bool ok = tryConnect(15000, portalMode);   // 测试期间保持热点存活
+    if (ok && portalMode) { exitPortal(); server.begin(); onWifiReady(); }
+    else if (ok) { onWifiReady(); }
+    else if (portalMode) { enterAPMode(); }    // 失败则恢复热点，手机可重连
+    String r = ok ? (String("{\"ok\":1,\"ip\":\"") + WiFi.localIP().toString() + "\"}")
+                  : "{\"ok\":0,\"msg\":\"连接失败，请检查名称密码或频段\"}";
+    server.send(200, "application/json", r);
+    Serial.printf("WiFi已切换: %s -> %s\n", cfgSsid, ok ? "成功" : "失败");
   });
 
   server.on("/api/scan", HTTP_GET, [] {
@@ -855,7 +874,8 @@ void setupServerRoutes() {
     if (!portalMode) { doc.to<JsonArray>(); String out; serializeJson(doc, out); server.send(200, "application/json", out); return; }
     int n = WiFi.scanNetworks();
     JsonArray arr = doc.to<JsonArray>();
-    for (int i = 0; i < n && i < 15; i++) {
+    for (int i = 0; i < n && arr.size() < 15; i++) {
+      if (!WiFi.SSID(i).length()) continue;   // 跳过隐藏网络（空名在下拉里无意义）
       JsonObject o = arr.add<JsonObject>();
       o["s"] = WiFi.SSID(i);
       o["q"] = WiFi.RSSI(i);
@@ -919,7 +939,15 @@ void setup() {
   setupServerRoutes();   // 只注册路由；server.begin() 必须等网络接口就绪后再调
 
   uint32_t t0 = millis();
-  if (tryConnect(12000)) {
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("[WiFi事件] STA断开 reason=%d\n", info.wifi_sta_disconnected.reason);
+    else if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED)
+      Serial.println("[WiFi事件] STA已关联");
+    else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP)
+      Serial.printf("[WiFi事件] 获得IP %s\n", WiFi.localIP().toString().c_str());
+  });
+  if (tryConnect(12000, false)) {
     wifiReady = true;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
     server.begin();        // STA 网络接口已就绪，安全
@@ -975,7 +1003,7 @@ void loop() {
   if (portalMode && millis() - lastPortalRetry >= 120000) {
     lastPortalRetry = millis();
     Serial.println("配网模式: 重试已存热点...");
-    if (tryConnect(8000)) {
+    if (tryConnect(8000, false)) {
       exitPortal();
       server.begin();      // STA 网络接口就绪后重新监听
       onWifiReady();
