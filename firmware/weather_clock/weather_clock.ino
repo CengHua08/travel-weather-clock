@@ -113,6 +113,7 @@ void loadConfig() {
   if (!cfgPass[0])  snprintf(cfgPass, sizeof(cfgPass), "%s", DEF_PASS);
   if (!cfgCity[0])  snprintf(cfgCity, sizeof(cfgCity), "%s", DEF_CITY);
   if (!cfgDisp[0])  snprintf(cfgDisp, sizeof(cfgDisp), "%s", cfgCity);
+  Serial.printf("配置: ssid=%s city=%s disp=%s bright=%d\n", cfgSsid, cfgCity, cfgDisp, cfgBright);
 }
 void saveConfig() {
   prefs.begin("wclock", false);
@@ -669,20 +670,25 @@ bool tryConnect(uint32_t ms) {
   return wifiReady;
 }
 
-void startPortal() {
-  portalMode = true;
-  wifiReady = false;        // STA 已断开，状态归零
-  uiDirty = true;
+void enterAPMode() {          // 建立热点+DNS；重试失败后可反复调用恢复
   uint64_t m = ESP.getEfuseMac();
   char apName[40];
   snprintf(apName, sizeof(apName), "WeatherClock-%04X", (uint16_t)(m >> 24));
   WiFi.mode(WIFI_AP_STA);
   WiFi.disconnect();
   WiFi.softAP(apName, "12345678");
+  dns.stop();
   dns.start(53, "*", WiFi.softAPIP());
   server.begin();          // AP 网络接口已就绪，安全
   Serial.printf("配网热点: %s pass=12345678 ip=%s\n",
                 apName, WiFi.softAPIP().toString().c_str());
+}
+
+void startPortal() {
+  portalMode = true;
+  wifiReady = false;        // STA 已断开，状态归零
+  uiDirty = true;
+  enterAPMode();
   drawPortalMain();
   drawOled();
 }
@@ -962,6 +968,21 @@ void loop() {
   // 每 10 分钟刷新天气；失败 30 秒重试
   if (wifiReady && !portalMode && millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
+  }
+
+  // 配网模式下每 2 分钟自动重试已存热点（手机热点省电被关后可自愈）
+  static uint32_t lastPortalRetry = 0;
+  if (portalMode && millis() - lastPortalRetry >= 120000) {
+    lastPortalRetry = millis();
+    Serial.println("配网模式: 重试已存热点...");
+    if (tryConnect(8000)) {
+      exitPortal();
+      server.begin();      // STA 网络接口就绪后重新监听
+      onWifiReady();
+      Serial.println("重试成功，退出配网模式");
+    } else {
+      enterAPMode();       // tryConnect 把模式切到了 STA，恢复热点
+    }
   }
 
   // 云漂移：每 2s 整场重绘（renderScene 内含文字补画）
