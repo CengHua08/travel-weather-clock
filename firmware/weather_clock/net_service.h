@@ -152,6 +152,8 @@ static void doFetchWeather(const NetJobMsg& job) {
       } else snprintf(u.err, sizeof(u.err), "JSON解析失败");
     } else {
       Serial.printf("天气 HTTP %d\n", code);
+      Serial.printf("[诊断] URL: %s\n", url.c_str());
+      Serial.printf("[诊断] body: %.240s\n", http.getString().c_str());
       if (code < 0) snprintf(u.err, sizeof(u.err), "%s", httpErrStr(code));
       else snprintf(u.err, sizeof(u.err), "HTTP%d", code);
     }
@@ -171,6 +173,7 @@ static void doLocate() {
   if (http.begin(sec, url)) {
     http.setTimeout(8000);
     int code = http.GET();
+    Serial.printf("[诊断] amap HTTP %d body: %.240s\n", code, http.getString().c_str());
     if (code == 200) {
       JsonDocument doc;
       if (!deserializeJson(doc, http.getString().c_str())) {
@@ -301,6 +304,11 @@ static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
   connReq.t0 = millis();
   connReq.timeoutMs = timeoutMs;
   dropSinceMs = 0;
+  // 上板实测（错密码回退场景）：候选连接失败后 SDK 自动重连仍在锤，
+  // 此时不 disconnect 就发起扫描/begin 会报 "sta is connecting, cannot set
+  // config" 并卡死。必须先断开在途连接，并把重连权交给本状态机（自愈已实现）
+  WiFi.disconnect();
+  WiFi.setAutoReconnect(false);
   WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
   WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
   WiFi.scanNetworks(true);               // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
