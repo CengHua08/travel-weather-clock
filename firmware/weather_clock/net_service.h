@@ -1,0 +1,303 @@
+#pragma once
+// ============ 网络服务：WiFi 连接状态机 + 天气/定位后台任务 ============
+// 设计要点：
+//   1. 主循环永不阻塞 —— 连接用异步扫描 + 状态机推进；天气/定位在 FreeRTOS 任务里跑
+//   2. 单写者 —— wx 只由网络任务提交（临界区成组拷贝）；cfg/net 只由主循环上下文写
+//   3. 候选 WiFi 凭据先验证后保存（connReq.saveOnOk），失败保留原配置
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include "app_state.h"
+#include "config_store.h"
+#include "display_ui.h"
+
+static const char API_KEY[] = "YOUR_SENIVERSE_KEY";   // 心知天气（提交附件前换 key）
+
+inline String urlEncode(const char* s) {
+  String out; char b[4];
+  for (; *s; s++) {
+    uint8_t c = (uint8_t)*s;
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+    else { sprintf(b, "%%%02X", c); out += b; }
+  }
+  return out;
+}
+
+// ============ 后台任务：天气 / 定位 ============
+enum class NetJob : uint8_t { FETCH_WEATHER, LOCATE };
+struct NetJobMsg {
+  NetJob type;
+  char   city[CFG_CITY_LEN];   // 任务快照：避免与主循环写 cfg 竞争
+  char   disp[CFG_DISP_LEN];
+};
+// 定位结果回传：任务不写 cfg，由主循环领取后落盘
+struct NetResult { bool ok; char city[CFG_CITY_LEN]; };
+
+static QueueHandle_t netJobQ = nullptr;
+static portMUX_TYPE  wxMux   = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE  resMux  = portMUX_INITIALIZER_UNLOCKED;
+static NetResult     lastResult;
+static volatile bool resultAvail = false;
+
+inline void commitWx(const WeatherState& w) {   // ESP32-C3 单核：临界区内主循环不会插入
+  taskENTER_CRITICAL(&wxMux);
+  wx = w;
+  wx.seq++;
+  taskEXIT_CRITICAL(&wxMux);
+}
+
+inline void postNetResult(const NetResult& r) {
+  taskENTER_CRITICAL(&resMux);
+  lastResult = r;
+  resultAvail = true;
+  taskEXIT_CRITICAL(&resMux);
+}
+
+inline bool pollNetResult(NetResult& out) {     // 主循环调用
+  bool av;
+  taskENTER_CRITICAL(&resMux);
+  av = resultAvail;
+  if (av) { out = lastResult; resultAvail = false; }
+  taskEXIT_CRITICAL(&resMux);
+  return av;
+}
+
+static void doFetchWeather(const NetJobMsg& job) {
+  WeatherState w;
+  taskENTER_CRITICAL(&wxMux); w = wx; taskEXIT_CRITICAL(&wxMux);
+  w.phase = WeatherPhase::FETCHING;             // UI 先显示"获取中"
+  w.lastFetchTryMs = millis();
+  commitWx(w);
+
+  bool ok = false;
+  WiFiClientSecure sec; sec.setInsecure();
+  HTTPClient http;
+  String url = String("https://api.seniverse.com/v3/weather/now.json?key=") + API_KEY +
+               "&location=" + urlEncode(job.city) + "&language=zh-Hans&unit=c";
+  if (http.begin(sec, url)) {
+    http.setTimeout(10000);
+    int code = http.GET();
+    if (code == 200) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, http.getString().c_str())) {
+        JsonVariant vt = doc["results"][0]["now"]["text"];
+        if (!vt.isNull()) {
+          snprintf(w.text, sizeof(w.text), "%s", vt.as<const char*>());
+          w.temp = doc["results"][0]["now"]["temperature"].as<int>();
+          w.code = doc["results"][0]["now"]["code"].as<int>();
+          snprintf(w.city, sizeof(w.city), "%s", job.disp);
+          time(&w.lastFetchT);
+          ok = true;
+          Serial.printf("天气: %s %dC code=%d (%s)\n", w.text, w.temp, w.code, w.city);
+        } else snprintf(w.err, sizeof(w.err), "数据为空");
+      } else snprintf(w.err, sizeof(w.err), "JSON解析失败");
+    } else {
+      Serial.printf("天气 HTTP %d\n", code);
+      snprintf(w.err, sizeof(w.err), "HTTP%d", code);
+    }
+    http.end();
+  } else snprintf(w.err, sizeof(w.err), "连接失败");
+
+  w.phase = ok ? WeatherPhase::OK : WeatherPhase::FAILED;
+  if (ok) w.err[0] = 0;
+  commitWx(w);
+}
+
+static void doLocate() {
+  NetResult r; r.ok = false; r.city[0] = 0;
+  HTTPClient http;
+  http.begin("http://ip-api.com/json/?lang=zh-CN");
+  http.setTimeout(8000);
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString().c_str())) {
+      JsonVariant vc = doc["city"];
+      if (!vc.isNull()) {
+        const char* city = vc.as<const char*>();
+        if (city[0] && strlen(city) <= 20) { snprintf(r.city, sizeof(r.city), "%s", city); r.ok = true; }
+      }
+    }
+  }
+  http.end();
+  Serial.printf("定位 %s HTTP%d\n", r.ok ? "OK" : "失败", code);
+  postNetResult(r);
+}
+
+static void netTaskFunc(void*) {
+  for (;;) {
+    NetJobMsg m;
+    if (xQueueReceive(netJobQ, &m, portMAX_DELAY) != pdTRUE) continue;
+    if (m.type == NetJob::FETCH_WEATHER) doFetchWeather(m);
+    else if (m.type == NetJob::LOCATE)   doLocate();
+  }
+}
+
+inline void netRequestJob(NetJob type, const char* city, const char* disp) {
+  if (!netJobQ) return;
+  NetJobMsg m;
+  m.type = type;
+  snprintf(m.city, sizeof(m.city), "%s", city ? city : "");
+  snprintf(m.disp, sizeof(m.disp), "%s", disp ? disp : "");
+  xQueueSend(netJobQ, &m, 0);
+}
+
+inline void netInit() {
+  netJobQ = xQueueCreate(4, sizeof(NetJobMsg));
+  xTaskCreatePinnedToCore(netTaskFunc, "nettask", 8192, nullptr, 1, nullptr, 0);
+}
+
+// ============ 配网门户（热点 + DNS + 服务已就绪时开启）============
+inline void enterAPMode() {
+  uint64_t m = ESP.getEfuseMac();
+  char apName[40];
+  snprintf(apName, sizeof(apName), "WeatherClock-%04X", (uint16_t)(m >> 24));
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect();
+  WiFi.softAP(apName, "12345678");
+  dns.stop();
+  dns.start(53, "*", WiFi.softAPIP());
+  server.begin();          // AP 网络接口已就绪，安全
+  net.portal = true;
+  net.phase = WifiPhase::OFFLINE;
+  Serial.printf("配网热点: %s pass=12345678 ip=%s\n", apName, WiFi.softAPIP().toString().c_str());
+}
+
+inline void exitPortal() {
+  net.portal = false;
+  dns.stop();
+  WiFi.mode(WIFI_STA);
+}
+
+inline void onWifiReady() {
+  configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
+  struct tm t;
+  net.timeValid = getLocalTime(&t, 10000);   // 至多阻塞 10s，仅连接成功瞬间发生
+  if (!net.timeValid) Serial.println("NTP 同步失败");
+  netRequestJob(NetJob::FETCH_WEATHER, cfg.city, cfg.disp);
+  uiDirty = true;
+}
+
+inline void startPortal() {
+  net.portal = true;
+  net.phase = WifiPhase::OFFLINE;
+  uiDirty = true;
+  enterAPMode();
+  drawPortalMain();
+  drawOled();
+}
+
+// ============ WiFi 连接状态机（非阻塞，loop 每轮 connTick 推进）============
+// IDLE → SCANNING（异步扫描）→ CONNECTING（轮询状态）→ IDLE
+enum class ConnStep : uint8_t { IDLE, SCANNING, CONNECTING };
+struct ConnReq {
+  char     ssid[33];
+  char     pass[64];
+  bool     keepAP;      // 测试期间保持热点
+  bool     saveOnOk;    // 成功后写入 NVS（网页换网=是；开机/自愈=否）
+  uint32_t t0;
+  uint32_t timeoutMs;
+};
+static ConnStep connStep = ConnStep::IDLE;
+static ConnReq  connReq;
+
+inline bool connBusy() { return connStep != ConnStep::IDLE; }
+
+static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
+                      bool keepAP, bool saveOnOk) {
+  snprintf(connReq.ssid, sizeof(connReq.ssid), "%s", ssid);
+  snprintf(connReq.pass, sizeof(connReq.pass), "%s", pass);
+  connReq.keepAP = keepAP;
+  connReq.saveOnOk = saveOnOk;
+  connReq.t0 = millis();
+  connReq.timeoutMs = timeoutMs;
+  WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
+  WiFi.scanNetworks(true);               // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
+  connStep = ConnStep::SCANNING;
+  net.phase = WifiPhase::SCANNING;
+  snprintf(net.msg, sizeof(net.msg), "扫描 %s...", connReq.ssid);
+}
+
+static void connFinish(bool ok) {
+  connStep = ConnStep::IDLE;
+  if (ok) {
+    net.phase = WifiPhase::ONLINE;
+    net.msg[0] = 0;
+    Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
+    if (connReq.saveOnOk) {              // 验证成功才提交 NVS
+      snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", connReq.ssid);
+      snprintf(cfg.pass, sizeof(cfg.pass), "%s", connReq.pass);
+      saveConfig(cfg);
+    }
+    if (net.portal) { exitPortal(); server.begin(); }
+    onWifiReady();
+    return;
+  }
+  Serial.printf("[连接失败 status=%d]\n", WiFi.status());
+  // 网页换网失败：立即回连原网络（候选凭据未写入 NVS，旧配置完好）
+  if (connReq.saveOnOk && !net.portal) {
+    connStart(cfg.ssid, cfg.pass, 8000, false, false);
+    return;
+  }
+  net.phase = WifiPhase::OFFLINE;
+  snprintf(net.msg, sizeof(net.msg), "连接 %s 失败", connReq.ssid);
+  if (net.portal) enterAPMode();         // 失败恢复热点，手机可重连重试
+}
+
+static void connTick() {
+  if (connStep == ConnStep::SCANNING) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING && millis() - connReq.t0 < 12000) return;   // 扫描中（12s 上限）
+    if (n < 0) n = 0;                    // 未触发/失败/超时 → 盲连
+    int best = -1;
+    for (int i = 0; i < n; i++)
+      if (WiFi.SSID(i) == connReq.ssid && (best < 0 || (int)WiFi.RSSI(i) > (int)WiFi.RSSI(best))) best = i;
+    if (best >= 0) {
+      Serial.printf("目标AP: %s ch=%d rssi=%d\n",
+                    WiFi.SSID(best).c_str(), WiFi.channel(best), WiFi.RSSI(best));
+      WiFi.begin(connReq.ssid, connReq.pass, WiFi.channel(best), WiFi.BSSID(best));
+    } else {
+      Serial.printf("扫描未发现 %s（共 %d 个网络），盲连\n", connReq.ssid, n);
+      WiFi.begin(connReq.ssid, connReq.pass);
+    }
+    WiFi.scanDelete();
+    connReq.t0 = millis();               // 连接超时从 begin 起算
+    connStep = ConnStep::CONNECTING;
+    net.phase = WifiPhase::CONNECTING;
+    snprintf(net.msg, sizeof(net.msg), "连接 %s...", connReq.ssid);
+    return;
+  }
+  if (connStep == ConnStep::CONNECTING) {
+    if (WiFi.status() == WL_CONNECTED) { connFinish(true); return; }
+    if (millis() - connReq.t0 >= connReq.timeoutMs) connFinish(false);
+  }
+}
+
+// 仅开机使用：同步等待状态机走完（开机画面本来就阻塞，与原版一致）
+inline bool connRunBlocking(uint32_t timeoutMs) {
+  uint32_t t0 = millis();
+  while (connBusy() && millis() - t0 < timeoutMs + 15000) { connTick(); delay(20); }
+  return net.phase == WifiPhase::ONLINE;
+}
+
+// ============ 非阻塞 WiFi 扫描（/api/scan 用，轮询收结果）============
+// 返回 true=仍在扫描；false=完成且结果已写入 arr
+inline bool scanCollect(JsonArray arr, int maxN) {
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return true;
+  if (n == WIFI_SCAN_FAILED) { WiFi.scanNetworks(true); return true; }   // 首次调用：触发
+  for (int i = 0; i < n && arr.size() < maxN; i++) {
+    if (!WiFi.SSID(i).length()) continue;   // 跳过隐藏网络（空名在下拉里无意义）
+    JsonObject o = arr.add<JsonObject>();
+    o["s"] = WiFi.SSID(i);
+    o["q"] = WiFi.RSSI(i);
+  }
+  WiFi.scanDelete();
+  return false;
+}

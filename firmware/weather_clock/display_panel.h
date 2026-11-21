@@ -1,0 +1,73 @@
+#pragma once
+// ============ 显示硬件层：双屏对象、背光、初始化 ============
+// 大屏接线: SCLK=0 MOSI=1 CS=3 DC=4 RES=10 BLK=18 VCC=3V3
+// I2C(板载OLED): SDA=5 SCL=6
+#include <LovyanGFX.hpp>
+#include "app_state.h"
+#include "cn_draw.h"
+
+// 大屏 2.4" ST7789 SPI
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7789 _panel;
+  lgfx::Bus_SPI _bus;
+public:
+  LGFX() {
+    auto bc = _bus.config();
+    bc.spi_host = SPI2_HOST; bc.spi_mode = 0;
+    bc.freq_write = 40000000; bc.freq_read = 16000000;
+    bc.spi_3wire = false; bc.use_lock = true;
+    bc.pin_sclk = 0; bc.pin_mosi = 1; bc.pin_miso = -1; bc.pin_dc = 4;
+    _bus.config(bc);
+    _panel.setBus(&_bus);
+    auto pc = _panel.config();
+    pc.pin_cs = 3; pc.pin_rst = 10; pc.pin_busy = -1;
+    pc.panel_width = 240; pc.panel_height = 320;
+    pc.memory_width = 240; pc.memory_height = 320;
+    pc.invert = false; pc.rgb_order = false;
+    pc.readable = false; pc.offset_x = 0; pc.offset_y = 0; pc.offset_rotation = 0;
+    pc.dummy_read_pixel = 8; pc.dummy_read_bits = 1;
+    pc.dlen_16bit = false; pc.bus_shared = false;
+    _panel.config(pc);
+    setPanel(&_panel);
+  }
+};
+
+// 板载 OLED SSD1306 I2C
+class LGFX_OLED : public lgfx::LGFX_Device {
+  lgfx::Panel_SSD1306 _panel;
+  lgfx::Bus_I2C _bus;
+public:
+  LGFX_OLED() {
+    auto bc = _bus.config();
+    bc.i2c_port = 0; bc.i2c_addr = 0x3C;
+    bc.freq_write = 400000; bc.freq_read = 400000;
+    bc.pin_sda = 5; bc.pin_scl = 6;
+    _bus.config(bc);
+    _panel.setBus(&_bus);
+    auto pc = _panel.config();
+    pc.panel_width = 128; pc.panel_height = 64;
+    _panel.config(pc);
+    setPanel(&_panel);
+  }
+};
+
+extern LGFX tft;
+extern LGFX_OLED oled;
+
+inline void applyBrightness() {
+  uint8_t duty = cfg.bright * 255 / 100;   // Q2 低边驱动：duty 越大越亮
+  ledcWrite(18, duty);
+}
+
+inline void initDisplay() {
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(0x1063);
+
+  oled.init();
+  oled.writeCommand(0xA1);   // 段重映射，纠正板载 OLED 左右镜像
+  oled.clear();
+  oled.setFont(&lgfx::fonts::Font2);
+  oled.setCursor(0, 0);
+  oled.print("TWEN51 booting...");
+}
