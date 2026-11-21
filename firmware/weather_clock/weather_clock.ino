@@ -711,6 +711,10 @@ void starTwinkle() {
 
 // ============ WiFi 连接与配网门户 ============
 bool tryConnect(const char* ssid, const char* pass, uint32_t ms, bool keepAP) {
+  // 上板实测（refactor 分支错密码回退场景）：候选连接失败后 SDK 自动重连仍在锤，
+  // 在途 connecting 状态下扫描/begin 会报 "sta is connecting, cannot set config"。
+  // 先断开在途连接。SDK 自动重连保留（main 无自实现掉线自愈，靠它恢复链路）
+  WiFi.disconnect();
   WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
   WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
   int n = WiFi.scanNetworks();           // 定位目标 AP（双频同名时取最强 BSSID）
