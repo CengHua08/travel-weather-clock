@@ -16,12 +16,14 @@
 #include <time.h>
 #include <LovyanGFX.hpp>
 #include "font_cn16.h"
+#include "root_ca.h"
 
 // ============ 首次开机默认值（之后以 NVS 保存的为准）============
 const char* DEF_SSID  = "test";
 const char* DEF_PASS  = "YOUR_WIFI_PASSWORD";
 const char* DEF_CITY  = "湘潭";
 const char* API_KEY   = "YOUR_SENIVERSE_KEY";   // 心知天气
+const char* AMAP_KEY  = "YOUR_AMAP_KEY";   // 高德Web服务key：IP定位免费档5000次/日、QPS3（提交附件前脱敏）
 
 // ============ 显示对象 ============
 class LGFX : public lgfx::LGFX_Device {
@@ -279,7 +281,7 @@ String urlEncode(const char* s) {
 // ============ 天气获取 ============
 bool fetchWeather() {
   lastFetchTryMs = millis();
-  WiFiClientSecure sec; sec.setInsecure();
+  WiFiClientSecure sec; sec.setCACert(ROOT_CA_DIGICERT_G2);   // 根证书校验防中间人；有效期检查依赖系统时间，NTP 同步后才可靠（onWifiReady 已保证顺序）
   HTTPClient http;
   String url = String("https://api.seniverse.com/v3/weather/now.json?key=") + API_KEY +
                "&location=" + urlEncode(cfgCity) + "&language=zh-Hans&unit=c";
@@ -311,32 +313,49 @@ bool fetchWeather() {
   return ok;
 }
 
-// ============ IP 自动定位（ip-api.com 中文城市名）============
+// ============ IP 自动定位（高德 IP 定位，HTTPS+根证书校验）============
+// 免费个人 key：IP定位 5000次/日、QPS 3（2022-06 调整公告，以控制台配额页为准）。
+// 仅用户点"自动定位"时调用，Web 层另有 60s 最小间隔，不会触碰配额。
+// 仅支持 IPv4、不解析国外 IP；city 对直辖市/无法解析 IP 可能返回空数组，此时回退 province。
 bool autoLocate() {
+  WiFiClientSecure sec; sec.setCACert(ROOT_CA_GLOBALSIGN_R3);
   HTTPClient http;
-  http.begin("http://ip-api.com/json/?lang=zh-CN");
+  String url = String("https://restapi.amap.com/v3/ip?key=") + AMAP_KEY + "&output=json";
+  if (!http.begin(sec, url)) { Serial.println("定位: 连接失败"); return false; }
   http.setTimeout(8000);
   bool ok = false;
   int code = http.GET();
   if (code == 200) {
     JsonDocument doc;
     if (!deserializeJson(doc, http.getString().c_str())) {
-      JsonVariant vc = doc["city"];
-      if (!vc.isNull()) {
-        const char* city = vc.as<const char*>();
-        if (city[0] && strlen(city) <= 20) {
-          snprintf(cfgCity, sizeof(cfgCity), "%s", city);
-          snprintf(cfgDisp, sizeof(cfgDisp), "%s", city);
-          snprintf(wCity, sizeof(wCity), "%s", cfgDisp);
-          saveConfig();
-          ok = true;
-          Serial.printf("定位成功: %s\n", city);
+      const char* info = doc["info"] | "?";
+      const char* infocode = doc["infocode"] | "?";
+      if (strcmp(doc["status"] | "", "1") == 0) {
+        JsonVariant vc = doc["city"];
+        const char* city = vc.is<const char*>() ? vc.as<const char*>() : nullptr;
+        if (!city || !city[0]) {                       // 空数组/null：直辖市或无法解析，回退省份
+          JsonVariant vp = doc["province"];
+          city = vp.is<const char*>() ? vp.as<const char*>() : nullptr;
+        }
+        if (city && city[0] && strcmp(city, "局域网") != 0) {
+          char buf[24];
+          snprintf(buf, sizeof(buf), "%s", city);
+          size_t n = strlen(buf);
+          if (n >= 3 && strcmp(buf + n - 3, "市") == 0) buf[n - 3] = 0;   // 去掉"市"后缀，与手填格式一致
+          if (buf[0] && strlen(buf) <= 20) {
+            snprintf(cfgCity, sizeof(cfgCity), "%s", buf);
+            snprintf(cfgDisp, sizeof(cfgDisp), "%s", buf);
+            snprintf(wCity, sizeof(wCity), "%s", cfgDisp);
+            saveConfig();
+            ok = true;
+            Serial.printf("定位成功: %s (adcode=%s)\n", buf, doc["adcode"] | "?");
+          }
         }
       }
+      if (!ok) Serial.printf("定位失败: info=%s infocode=%s\n", info, infocode);   // 10003=配额超限 10001=key无效
     }
-  }
+  } else Serial.printf("定位 HTTP %d\n", code);
   http.end();
-  Serial.printf("定位 %s HTTP%d\n", ok ? "OK" : "失败", code);
   return ok;
 }
 
@@ -908,6 +927,11 @@ void setupServerRoutes() {
 
   server.on("/api/locate", HTTP_POST, [] {
     if (!wifiReady || portalMode) { sendResult(400, false, "无网络，先连接WiFi", nullptr, nullptr); return; }
+    static uint32_t lastLocateMs = 0;               // 高德免费档限流保护：60s 最小间隔
+    if (lastLocateMs && millis() - lastLocateMs < 60000) {
+      sendResult(429, false, "定位过于频繁，请一分钟后再试", nullptr, nullptr); return;
+    }
+    lastLocateMs = millis();
     bool ok = autoLocate();
     pendingRefetch = ok;
     if (ok) sendResult(200, true, nullptr, nullptr, cfgCity);
