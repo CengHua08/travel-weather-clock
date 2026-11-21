@@ -1,0 +1,269 @@
+#pragma once
+// ============ Web 控制页与 API 路由 ============
+// 响应统一走 sendResult/ArduinoJson；换网与扫描均为异步接口，前端轮询 /api/status
+#include <ArduinoJson.h>
+#include "app_state.h"
+#include "config_store.h"
+#include "net_service.h"
+#include "display_panel.h"
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>旅行天气时钟</title><style>
+body{background:#101828;color:#e8eef7;font-family:system-ui;max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:20px}h2{font-size:15px;color:#8fb8e8;margin:18px 0 8px}
+.card{background:#1b2536;border-radius:12px;padding:12px;margin:8px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.k{color:#7fa0c4;font-size:12px}.v{font-size:16px;font-weight:600}
+input{background:#0d1420;color:#e8eef7;border:1px solid #33415e;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin:4px 0}
+button{background:#2d7dd2;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 2px;font-size:14px}
+button.gray{background:#3a4a63}button.orange{background:#c25e1e}
+.row{display:flex;gap:6px;align-items:center}#br{flex:1}
+small{color:#5e7397}
+</style></head><body>
+<h1>⏰ 旅行天气时钟</h1>
+<div class="card"><div class="grid">
+<div><div class="k">城市</div><div class="v" id="city">-</div></div>
+<div><div class="k">天气</div><div class="v" id="weather">-</div></div>
+<div><div class="k">信号</div><div class="v" id="rssi">-</div></div>
+<div><div class="k">内存</div><div class="v" id="heap">-</div></div>
+<div><div class="k">运行</div><div class="v" id="up">-</div></div>
+<div><div class="k">IP</div><div class="v" id="ip">-</div></div>
+</div><small id="mode"></small></div>
+
+<h2>城市设置</h2>
+<div class="card">
+<input id="cityIn" placeholder="天气城市（地级市，如 湘潭）">
+<input id="dispIn" placeholder="显示位置（可含区县，如 湘潭市雨湖区）">
+<button onclick="setCity()">保存城市</button>
+<button class="orange" onclick="locate()">自动定位</button>
+<small>免费天气接口只支持地级市；想要区县级显示请手填"显示位置"，自动定位返回市级</small></div>
+
+<h2>背光亮度</h2>
+<div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
+<span id="brv"></span><button onclick="setBright()">应用</button></div></div>
+
+<h2>场景预览</h2>
+<div class="card">
+<button class="gray" onclick="setScene(0)">晴</button>
+<button class="gray" onclick="setScene(1)">多云</button>
+<button class="gray" onclick="setScene(2)">阴</button>
+<button class="gray" onclick="setScene(3)">雨</button>
+<button class="gray" onclick="setScene(4)">雪</button>
+<button class="gray" onclick="setScene(5)">夜</button>
+<button class="orange" onclick="setScene('auto')">恢复自动</button>
+<small>手动预览某场景用于演示；恢复自动后随真实天气与昼夜联动</small></div>
+
+<h2>WiFi 配置（换环境用）</h2>
+<div class="card">
+<button class="gray" onclick="scan()">扫描周边WiFi</button>
+<select id="ssidSel" style="width:100%"><option value="">— 点上方扫描后在此选择 —</option></select>
+<input id="ssid" placeholder="WiFi名称（也可手动输入）">
+<input id="pass" type="password" placeholder="WiFi密码">
+<button onclick="setWifi()">连接并保存</button>
+<small>连接在后台进行；失败会保留原WiFi配置，结果见状态栏</small></div>
+
+<h2>其他</h2>
+<div class="card"><button class="gray" onclick="portal()">进入配网模式(断开WiFi开热点)</button>
+<button class="gray" onclick="reboot()">重启设备</button></div>
+
+<script>
+const $=id=>document.getElementById(id);
+async function st(){try{const r=await fetch('/api/status');const d=await r.json();
+$('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
+$('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
+$('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
+$('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';
+let m=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');
+if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;}catch(e){}}
+async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
+async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
+async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
+async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败')}
+async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
+const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
+if(!r.ok)return alert(r.msg||'请求失败');
+alert('正在后台连接 '+$('ssid').value+'，结果会弹窗提示');watchWifi()}
+async function watchWifi(){let n=0;const t=setInterval(async()=>{try{const d=await(await fetch('/api/status')).json();
+if(d.wifiOp=='ok'){clearInterval(t);alert('已连接 '+d.wifiOpSsid+'，IP '+d.ip);st()}
+else if(d.wifiOp=='fail'){clearInterval(t);alert('连接 '+d.wifiOpSsid+' 失败，已保留原WiFi配置');st()}
+else if(++n>20){clearInterval(t);alert('连接超时，请稍后查看状态栏');st()}}catch(e){}},1500)}
+async function scan(){const r=await fetch('/api/scan');const d=await r.json();
+const sel=$('ssidSel');sel.textContent='';
+if(d.scanning){const o=document.createElement('option');o.textContent='扫描中...';sel.appendChild(o);setTimeout(scan,1000);return}
+const list=d.list||[];
+const head=document.createElement('option');head.value='';head.textContent='— 共 '+list.length+' 个，点选 —';sel.appendChild(head);
+list.forEach(s=>{const o=document.createElement('option');o.value=s.s;o.textContent=s.s+' ('+s.q+'dBm)';sel.appendChild(o)})}
+async function portal(){if(confirm('将断开当前WiFi并开启配网热点，继续？')){await post('/api/portal',{});location.href='http://192.168.4.1/'}}
+async function reboot(){if(confirm('重启设备？')){await post('/api/reboot',{})}}
+$('br').addEventListener('input',()=>{$('brv').textContent=$('br').value+'%'});
+$('ssidSel').addEventListener('change',()=>{$('ssid').value=$('ssidSel').value});
+st();setInterval(st,3000);
+</script></body></html>)rawliteral";
+
+// 统一 JSON 响应：动态值经 ArduinoJson 转义（不用默认参数，避开 Arduino 原型生成问题）
+inline void sendResult(int code, bool ok, const char* msg, const char* ip, const char* city) {
+  JsonDocument doc;
+  doc["ok"] = ok ? 1 : 0;
+  if (msg)  doc["msg"] = msg;
+  if (ip)   doc["ip"] = ip;
+  if (city) doc["city"] = city;
+  String out; serializeJson(doc, out);
+  server.send(code, "application/json", out);
+}
+
+const char* wifiPhaseStr() {   // 连接状态机现状；配网模式由 mode 字段表达，不遮蔽真实状态
+  switch (net.phase) {
+    case WifiPhase::ONLINE:     return "online";
+    case WifiPhase::CONNECTING: return "connecting";
+    case WifiPhase::SCANNING:   return "scanning";
+    default:                    return "offline";
+  }
+}
+
+const char* wifiOpStr() {      // 网页换网操作凭据：none/switching/ok/fail
+  switch (net.op) {
+    case WifiOp::SWITCHING: return "switching";
+    case WifiOp::OK:        return "ok";
+    case WifiOp::FAIL:      return "fail";
+    default:                return "none";
+  }
+}
+
+const char* wxPhaseStr() {
+  switch (wx.phase) {
+    case WeatherPhase::FETCHING: return "fetching";
+    case WeatherPhase::OK:       return "ok";
+    case WeatherPhase::FAILED:   return "failed";
+    default:                     return "empty";
+  }
+}
+
+void setupServerRoutes() {
+  server.on("/", HTTP_GET, [] { server.send(200, "text/html", INDEX_HTML); });
+
+  server.on("/api/status", HTTP_GET, [] {
+    JsonDocument doc;
+    doc["mode"]   = net.portal ? "ap" : "sta";
+    doc["online"] = (net.phase == WifiPhase::ONLINE && !net.portal);
+    doc["wifiPhase"] = wifiPhaseStr();
+    doc["wifiOp"]    = wifiOpStr();
+    doc["wifiOpSsid"] = net.opSsid;
+    doc["wxPhase"] = wxPhaseStr();
+    doc["wxErr"] = wx.err;
+    doc["netMsg"] = net.msg;
+    doc["city"]   = cfg.city;
+    doc["disp"]   = cfg.disp;
+    doc["weather"] = wx.hasData ? wx.text : "--";
+    doc["temp"]   = wx.hasData ? wx.temp : -99;
+    doc["bright"] = cfg.bright;
+    doc["rssi"]   = WiFi.RSSI();
+    doc["ip"]     = net.portal ? WiFi.softAPIP().toString()
+                               : (net.phase == WifiPhase::ONLINE ? WiFi.localIP().toString() : "-");
+    doc["heap"]   = ESP.getFreeHeap() / 1024;
+    uint32_t up = millis() / 1000;
+    char ub[12];
+    snprintf(ub, sizeof(ub), "%02lu:%02lu:%02lu",
+             (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
+    doc["up"] = ub;
+    if (wx.hasData && wx.lastFetchT) {
+      struct tm ft; localtime_r(&wx.lastFetchT, &ft);
+      char fb[8]; strftime(fb, sizeof(fb), "%H:%M", &ft);
+      doc["lastUp"] = fb;
+    } else doc["lastUp"] = "--";
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  server.on("/api/city", HTTP_POST, [] {
+    String c = server.arg("city"), d2 = server.arg("disp");
+    c.trim(); d2.trim();
+    if (!c.length() || c.length() > 20) { sendResult(400, false, "天气城市为1-7个汉字(地级市)", nullptr, nullptr); return; }
+    if (d2.length() > 36) d2 = d2.substring(0, 36);
+    snprintf(cfg.city, sizeof(cfg.city), "%s", c.c_str());
+    snprintf(cfg.disp, sizeof(cfg.disp), "%s", d2.length() ? d2.c_str() : c.c_str());
+    bool saved = saveConfig(cfg);
+    cfgVer++;   // 城市变更：在途的旧城市结果将判过期丢弃（R3）
+    bool accepted = requestWeatherFetch(cfg.city, cfg.disp);
+    if (saved && accepted) sendResult(200, true, nullptr, nullptr, nullptr);
+    else if (saved) sendResult(200, true, "城市已生效，刷新稍后自动执行（任务忙）", nullptr, nullptr);
+    else sendResult(200, true, "城市已生效但NVS保存失败，重启后会丢失", nullptr, nullptr);
+  });
+
+  server.on("/api/bright", HTTP_POST, [] {
+    int v = server.arg("v").toInt();
+    if (v < 0 || v > 100) { sendResult(400, false, "0-100", nullptr, nullptr); return; }
+    cfg.bright = v;
+    applyBrightness();
+    if (!saveConfig(cfg)) { sendResult(200, false, "亮度已生效但NVS保存失败，重启后会丢失", nullptr, nullptr); return; }
+    sendResult(200, true, nullptr, nullptr, nullptr);
+  });
+
+  // 异步换网：候选凭据进状态机先验证，成功才写 NVS；前端轮询 /api/status 看结果
+  server.on("/api/wifi", HTTP_POST, [] {
+    String s = server.arg("ssid"), p = server.arg("pass");
+    s.trim();
+    if (!s.length() || s.length() > 32) { sendResult(400, false, "WiFi名称不合法", nullptr, nullptr); return; }
+    connStart(s.c_str(), p.c_str(), 15000, net.portal, true);
+    sendResult(200, true, "正在后台连接，请留意状态栏结果", nullptr, nullptr);
+    Serial.printf("WiFi切换请求: %s\n", s.c_str());
+  });
+
+  // 非阻塞扫描：第一次触发，之后轮询收结果
+  server.on("/api/scan", HTTP_GET, [] {
+    JsonDocument doc;
+    if (!net.portal) { doc["scanning"] = false; doc["list"].to<JsonArray>(); String out; serializeJson(doc, out); server.send(200, "application/json", out); return; }
+    JsonArray arr = doc["list"].to<JsonArray>();
+    bool busy = scanCollect(arr, 15);
+    doc["scanning"] = busy;
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+
+  // 异步定位：后台任务跑，结果由主循环落盘后自动出现在 /api/status
+  server.on("/api/locate", HTTP_POST, [] {
+    if (net.phase != WifiPhase::ONLINE || net.portal) { sendResult(400, false, "无网络，先连接WiFi", nullptr, nullptr); return; }
+    static uint32_t lastLocateMs = 0;               // 高德免费档限流保护：60s 最小间隔
+    if (lastLocateMs && millis() - lastLocateMs < 60000) {
+      sendResult(429, false, "定位过于频繁，请一分钟后再试", nullptr, nullptr); return;
+    }
+    if (!netRequestJob(NetJob::LOCATE, "", "")) {   // 受理必须确认：忙时不消费限流窗口
+      sendResult(429, false, "任务忙，请稍后再试", nullptr, nullptr); return;
+    }
+    lastLocateMs = millis();                        // 实际受理后才计时
+    sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
+  });
+
+  // 场景预览（演示用）：v=0晴 1多云 2阴 3雨 4雪 5夜；v=auto 恢复自动联动
+  server.on("/api/scene", HTTP_POST, [] {
+    String v = server.arg("v"); v.trim();
+    if (v == "auto" || !v.length()) {
+      sceneOverride = -1;
+    } else {
+      int n = v.toInt();
+      if (n < 0 || n > 5) { sendResult(400, false, "取值 0-5 或 auto", nullptr, nullptr); return; }
+      sceneOverride = n;
+    }
+    updateScene(true);
+    sendResult(200, true, nullptr, nullptr, nullptr);
+  });
+
+  server.on("/api/portal", HTTP_POST, [] {
+    startPortal();
+    sendResult(200, true, nullptr, nullptr, nullptr);
+  });
+
+  server.on("/api/reboot", HTTP_POST, [] {
+    sendResult(200, true, nullptr, nullptr, nullptr);
+    delay(300);
+    ESP.restart();
+  });
+
+  server.onNotFound([] {
+    if (net.portal) {
+      server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+      server.send(302, "text/plain", "");
+    } else server.send(404, "text/plain", "not found");
+  });
+}
