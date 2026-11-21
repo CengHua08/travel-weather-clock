@@ -117,26 +117,40 @@ void loadConfig() {
   if (!cfgDisp[0])  snprintf(cfgDisp, sizeof(cfgDisp), "%s", cfgCity);
   Serial.printf("配置: ssid=%s city=%s disp=%s bright=%d\n", cfgSsid, cfgCity, cfgDisp, cfgBright);
 }
-// 返回持久化是否成功；接口层据此提示"已保存/保存失败"，避免假成功（NVS 打开/写入都可能失败）
+// 返回持久化是否成功；接口层据此提示"已保存/保存失败"，避免假成功。
+// 逐字段写入并逐条日志（不用 && 短路链）：任一字段失败仍尝试其余字段，且能定位失败项
 bool saveConfig() {
   if (!prefs.begin("wclock", false)) return false;
-  bool ok = prefs.putString("ssid", cfgSsid) == strlen(cfgSsid)
-         && prefs.putString("pass", cfgPass) == strlen(cfgPass)
-         && prefs.putString("city", cfgCity) == strlen(cfgCity)
-         && prefs.putString("disp", cfgDisp) == strlen(cfgDisp)
-         && prefs.putUChar("bright", cfgBright) == 1;
+  bool ok = true;
+  if (prefs.putString("ssid", cfgSsid) != strlen(cfgSsid)) { ok = false; Serial.println("NVS: ssid 写入失败"); }
+  if (prefs.putString("pass", cfgPass) != strlen(cfgPass)) { ok = false; Serial.println("NVS: pass 写入失败"); }
+  if (prefs.putString("city", cfgCity) != strlen(cfgCity)) { ok = false; Serial.println("NVS: city 写入失败"); }
+  if (prefs.putString("disp", cfgDisp) != strlen(cfgDisp)) { ok = false; Serial.println("NVS: disp 写入失败"); }
+  if (prefs.putUChar("bright", cfgBright) != 1)            { ok = false; Serial.println("NVS: bright 写入失败"); }
   prefs.end();
   return ok;
 }
 
+// 夜间自动调光（时间驱动近似，零硬件）：22:00-6:00 生效亮度 = min(手动值, 40)。
+// BH1750 就位后由此处改为光照策略驱动（预留传感器升级点）
+uint8_t effectiveBright() {
+  uint8_t v = cfgBright;
+  struct tm t;
+  if (timeValid && getLocalTime(&t, 0) && (t.tm_hour >= 22 || t.tm_hour < 6))
+    v = v < 40 ? v : 40;
+  return v;
+}
+
 void applyBrightness() {
-  uint8_t duty = cfgBright * 255 / 100;   // Q2 低边驱动：duty 越大越亮
+  uint8_t duty = effectiveBright() * 255 / 100;   // Q2 低边驱动：duty 越大越亮
   ledcWrite(18, duty);
 }
 
 // ============ 场景引擎：全局数据（行为函数在文件后部）============
 enum Scene { SC_SUNNY, SC_CLOUDY, SC_OVERCAST, SC_RAIN, SC_SNOW, SC_NIGHT };
 Scene curScene = SC_CLOUDY;
+// 场景预览覆盖（演示用）：>=0 强制选择对应场景，-1 恢复天气/昼夜自动联动
+int sceneOverride = -1;
 
 #define RGB565(r,g,b) ((((uint32_t)(r)&0xF8)<<8)|(((g)&0xFC)<<3)|((b)>>3))
 
@@ -280,6 +294,18 @@ String urlEncode(const char* s) {
   return out;
 }
 
+// HTTPClient 负数错误码 → 可读短词（面板小字与串口日志用）
+const char* httpErrStr(int code) {
+  switch (code) {
+    case -1:  return "连接被拒";
+    case -4:  return "未连接";
+    case -5:  return "连接中断";
+    case -8:  return "内存不足";
+    case -11: return "读超时";
+    default:  return "网络错误";
+  }
+}
+
 // ============ 天气获取 ============
 bool fetchWeather() {
   lastFetchTryMs = millis();
@@ -309,7 +335,8 @@ bool fetchWeather() {
     } else strcpy(fetchErr, "JSON解析失败");
   } else {
     Serial.printf("天气 HTTP %d\n", code);
-    snprintf(fetchErr, sizeof(fetchErr), "HTTP%d", code);
+    if (code < 0) snprintf(fetchErr, sizeof(fetchErr), "%s", httpErrStr(code));
+    else snprintf(fetchErr, sizeof(fetchErr), "HTTP%d", code);
   }
   http.end();
   return ok;
@@ -638,6 +665,7 @@ void updateScene(bool force) {
   else if (strstr(wText, "雨")) want = SC_RAIN;
   else if (strstr(wText, "云")) want = SC_CLOUDY;
   else if (strstr(wText, "晴")) want = SC_SUNNY;
+  if (sceneOverride >= 0) want = (Scene)sceneOverride;   // 手动预览优先（演示用）
   if (force || want != curScene) {
     curScene = want;
     applyPalette();
@@ -785,6 +813,17 @@ small{color:#5e7397}
 <div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
 <span id="brv"></span><button onclick="setBright()">应用</button></div></div>
 
+<h2>场景预览</h2>
+<div class="card">
+<button class="gray" onclick="setScene(0)">晴</button>
+<button class="gray" onclick="setScene(1)">多云</button>
+<button class="gray" onclick="setScene(2)">阴</button>
+<button class="gray" onclick="setScene(3)">雨</button>
+<button class="gray" onclick="setScene(4)">雪</button>
+<button class="gray" onclick="setScene(5)">夜</button>
+<button class="orange" onclick="setScene('auto')">恢复自动</button>
+<small>手动预览某场景用于演示；恢复自动后随真实天气与昼夜联动</small></div>
+
 <h2>WiFi 配置（换环境用）</h2>
 <div class="card">
 <button class="gray" onclick="scan()">扫描周边WiFi</button>
@@ -809,6 +848,7 @@ async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-
 async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'定位到: '+r.city:'定位失败'+(r.msg?': '+r.msg:''));st()}
 async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
+async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败')}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
 alert(r.ok?('已连接 '+r.ip+(r.msg?' ('+r.msg+')':'')):'连接失败'+(r.msg?': '+r.msg:'，请检查名称密码后重试'));st()}
@@ -941,6 +981,20 @@ void setupServerRoutes() {
     else sendResult(200, false, "定位失败，稍后重试", nullptr, nullptr);
   });
 
+  // 场景预览（演示用）：v=0晴 1多云 2阴 3雨 4雪 5夜；v=auto 恢复自动联动
+  server.on("/api/scene", HTTP_POST, [] {
+    String v = server.arg("v"); v.trim();
+    if (v == "auto" || !v.length()) {
+      sceneOverride = -1;
+    } else {
+      int n = v.toInt();
+      if (n < 0 || n > 5) { sendResult(400, false, "取值 0-5 或 auto", nullptr, nullptr); return; }
+      sceneOverride = n;
+    }
+    updateScene(true);
+    sendResult(200, true, nullptr, nullptr, nullptr);
+  });
+
   server.on("/api/portal", HTTP_POST, [] {
     startPortal();
     sendResult(200, true, nullptr, nullptr, nullptr);
@@ -1015,6 +1069,13 @@ void loop() {
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
+    // 掉线诚实化：SDK 自动重连负责恢复链路，这里让 wifiReady/显示如实反映连接状态
+    if (wifiReady && WiFi.status() != WL_CONNECTED) { wifiReady = false; uiDirty = true; }
+    else if (!wifiReady && !portalMode && WiFi.status() == WL_CONNECTED) {
+      wifiReady = true; uiDirty = true;
+      onWifiReady();             // 重连成功：重新对时并安排天气刷新
+    }
+    applyBrightness();           // 夜间自动调光逐秒生效（生效值=手动值，22:00-6:00 上限 40）
     updateScene(false);          // 天气文字/昼夜切换 → 场景联动
     struct tm t;
     if (getLocalTime(&t, 0)) {
@@ -1025,7 +1086,8 @@ void loop() {
         if (!portalMode) {
           drawClock();
           if (t.tm_sec == 0) { drawDate(); drawStatus(); }
-          if (t.tm_min == 0 && t.tm_sec == 0) configTzTime("CST-8", "ntp.aliyun.com");
+          if (t.tm_min == 0 && t.tm_sec == 0)
+            configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
         }
       }
     }
@@ -1037,9 +1099,10 @@ void loop() {
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
   }
 
-  // 每 10 分钟刷新天气；失败 30 秒重试；时钟未同步前不拉（证书校验依赖系统时间）
+  // 每 10 分钟刷新天气；失败 30 秒重试（按最近一次尝试的结果选间隔，
+  // weatherReady 只表示缓存可用，不参与调度）；时钟未同步前不拉
   if (wifiReady && !portalMode && timeValid &&
-      millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
+      millis() - lastFetchTryMs > (fetchErr[0] ? 30000UL : 600000UL)) {
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
   }
 
