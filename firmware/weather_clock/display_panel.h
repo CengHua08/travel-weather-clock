@@ -40,6 +40,8 @@ public:
   LGFX_OLED() {
     auto bc = _bus.config();
     bc.i2c_port = 0; bc.i2c_addr = 0x3C;
+    // OLED I2C 400kHz：此前「反复黑白屏」实为 server.begin 时序死锁导致的重启循环（已修复），
+    // 非频率问题——400kHz 实测稳定（40min 长跑 + 目视），勿再降频
     bc.freq_write = 400000; bc.freq_read = 400000;
     bc.pin_sda = 5; bc.pin_scl = 6;
     _bus.config(bc);
