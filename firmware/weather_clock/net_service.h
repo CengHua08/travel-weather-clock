@@ -1,9 +1,11 @@
 #pragma once
 // ============ 网络服务：WiFi 连接状态机 + 天气/定位后台任务 ============
 // 设计要点：
-//   1. 主循环永不阻塞 —— 连接用异步扫描 + 状态机推进；天气/定位在 FreeRTOS 任务里跑
-//   2. 单写者 —— wx 只由网络任务提交（临界区成组拷贝）；cfg/net 只由主循环上下文写
-//   3. 候选 WiFi 凭据先验证后保存（connReq.saveOnOk），失败保留原配置
+//   1. 主循环永不阻塞 —— 连接用异步扫描 + 状态机推进；天气/定位 I/O 在 FreeRTOS 任务里跑
+//   2. 状态所有权 —— cfg/wx/net 全部只由主循环上下文写；任务只做 I/O，经队列收活、
+//      经结果槽回传完整结果，由主循环统一提交状态并触发重绘（避免跨任务写共享结构）
+//   3. 候选 WiFi 凭据先验证后保存（connReq.saveOnOk），失败保留原配置并回连原网络
+//   4. 请求受理必须确认：队列满时调用方拿到 false，可明确报"忙"，不做假成功
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -30,28 +32,31 @@ inline String urlEncode(const char* s) {
   return out;
 }
 
-// ============ 后台任务：天气 / 定位 ============
+// ============ 后台任务：天气 / 定位（只做 I/O）============
 enum class NetJob : uint8_t { FETCH_WEATHER, LOCATE };
 struct NetJobMsg {
   NetJob type;
   char   city[CFG_CITY_LEN];   // 任务快照：避免与主循环写 cfg 竞争
   char   disp[CFG_DISP_LEN];
 };
-// 定位结果回传：任务不写 cfg，由主循环领取后落盘
+// 定位结果：任务不写 cfg，由主循环领取后落盘
 struct NetResult { bool ok; char city[CFG_CITY_LEN]; };
+// 天气结果：完整一份回传，主循环领取后统一提交 wx（一次提交一个完整结果，无跨任务脏写）
+struct WeatherUpdate {
+  bool ok;
+  char text[24];
+  int  temp, code;
+  char city[CFG_DISP_LEN];     // 显示名快照（来自任务参数）
+  char err[16];
+};
 
 static QueueHandle_t netJobQ = nullptr;
-static portMUX_TYPE  wxMux   = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE  resMux  = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE  upMux   = portMUX_INITIALIZER_UNLOCKED;
 static NetResult     lastResult;
 static volatile bool resultAvail = false;
-
-inline void commitWx(const WeatherState& w) {   // ESP32-C3 单核：临界区内主循环不会插入
-  taskENTER_CRITICAL(&wxMux);
-  wx = w;
-  wx.seq++;
-  taskEXIT_CRITICAL(&wxMux);
-}
+static WeatherUpdate wxUpdate;
+static volatile bool wxUpdateAvail = false;
 
 inline void postNetResult(const NetResult& r) {
   taskENTER_CRITICAL(&resMux);
@@ -69,15 +74,44 @@ inline bool pollNetResult(NetResult& out) {     // 主循环调用
   return av;
 }
 
-static void doFetchWeather(const NetJobMsg& job) {
-  WeatherState w;
-  taskENTER_CRITICAL(&wxMux); w = wx; taskEXIT_CRITICAL(&wxMux);
-  w.phase = WeatherPhase::FETCHING;             // UI 先显示"获取中"
-  w.lastFetchTryMs = millis();
-  commitWx(w);
+inline void postWeatherUpdate(const WeatherUpdate& u) {
+  taskENTER_CRITICAL(&upMux);
+  wxUpdate = u;
+  wxUpdateAvail = true;
+  taskEXIT_CRITICAL(&upMux);
+}
 
-  bool ok = false;
-  WiFiClientSecure sec; sec.setCACert(ROOT_CA_DIGICERT_G2);   // 根证书校验防中间人；有效期检查依赖系统时间，onWifiReady 已保证 NTP 先行
+inline bool pollWeatherUpdate(WeatherUpdate& out) {   // 主循环调用
+  bool av;
+  taskENTER_CRITICAL(&upMux);
+  av = wxUpdateAvail;
+  if (av) { out = wxUpdate; wxUpdateAvail = false; }
+  taskEXIT_CRITICAL(&upMux);
+  return av;
+}
+
+// 仅主循环调用（wx 唯一写者 = 主循环，无需临界区）：提交一份完整天气结果
+// 失败只更新尝试状态，已有效的旧数据（text/temp/city/lastFetchT）原样保留
+inline void commitWeatherUpdate(const WeatherUpdate& u) {
+  wx.phase = u.ok ? WeatherPhase::OK : WeatherPhase::FAILED;
+  if (u.ok) {
+    snprintf(wx.text, sizeof(wx.text), "%s", u.text);
+    wx.temp = u.temp;
+    wx.code = u.code;
+    snprintf(wx.city, sizeof(wx.city), "%s", u.city);
+    wx.hasData = true;
+    time(&wx.lastFetchT);
+    wx.err[0] = 0;
+  } else {
+    snprintf(wx.err, sizeof(wx.err), "%s", u.err);
+  }
+}
+
+static void doFetchWeather(const NetJobMsg& job) {
+  WeatherUpdate u;
+  u.ok = false; u.text[0] = 0; u.temp = 0; u.code = 0; u.err[0] = 0;
+  snprintf(u.city, sizeof(u.city), "%s", job.disp);
+  WiFiClientSecure sec; sec.setCACert(ROOT_CA_DIGICERT_G2);   // 根证书校验防中间人；有效期检查依赖系统时间
   HTTPClient http;
   String url = String("https://api.seniverse.com/v3/weather/now.json?key=") + API_KEY +
                "&location=" + urlEncode(job.city) + "&language=zh-Hans&unit=c";
@@ -89,25 +123,20 @@ static void doFetchWeather(const NetJobMsg& job) {
       if (!deserializeJson(doc, http.getString().c_str())) {
         JsonVariant vt = doc["results"][0]["now"]["text"];
         if (!vt.isNull()) {
-          snprintf(w.text, sizeof(w.text), "%s", vt.as<const char*>());
-          w.temp = doc["results"][0]["now"]["temperature"].as<int>();
-          w.code = doc["results"][0]["now"]["code"].as<int>();
-          snprintf(w.city, sizeof(w.city), "%s", job.disp);
-          time(&w.lastFetchT);
-          ok = true;
-          Serial.printf("天气: %s %dC code=%d (%s)\n", w.text, w.temp, w.code, w.city);
-        } else snprintf(w.err, sizeof(w.err), "数据为空");
-      } else snprintf(w.err, sizeof(w.err), "JSON解析失败");
+          snprintf(u.text, sizeof(u.text), "%s", vt.as<const char*>());
+          u.temp = doc["results"][0]["now"]["temperature"].as<int>();
+          u.code = doc["results"][0]["now"]["code"].as<int>();
+          u.ok = true;
+          Serial.printf("天气: %s %dC code=%d (%s)\n", u.text, u.temp, u.code, u.city);
+        } else snprintf(u.err, sizeof(u.err), "数据为空");
+      } else snprintf(u.err, sizeof(u.err), "JSON解析失败");
     } else {
       Serial.printf("天气 HTTP %d\n", code);
-      snprintf(w.err, sizeof(w.err), "HTTP%d", code);
+      snprintf(u.err, sizeof(u.err), "HTTP%d", code);
     }
     http.end();
-  } else snprintf(w.err, sizeof(w.err), "连接失败");
-
-  w.phase = ok ? WeatherPhase::OK : WeatherPhase::FAILED;
-  if (ok) w.err[0] = 0;
-  commitWx(w);
+  } else snprintf(u.err, sizeof(u.err), "连接失败");
+  postWeatherUpdate(u);
 }
 
 // 高德 IP 定位（HTTPS+根证书校验）。免费档 5000次/日、QPS3，Web 层另有 60s 限流。
@@ -159,13 +188,22 @@ static void netTaskFunc(void*) {
   }
 }
 
-inline void netRequestJob(NetJob type, const char* city, const char* disp) {
-  if (!netJobQ) return;
+// 受理必须确认：返回 false = 队列满/任务未起，调用方应报"忙"而非假成功
+inline bool netRequestJob(NetJob type, const char* city, const char* disp) {
+  if (!netJobQ) return false;
   NetJobMsg m;
   m.type = type;
   snprintf(m.city, sizeof(m.city), "%s", city ? city : "");
   snprintf(m.disp, sizeof(m.disp), "%s", disp ? disp : "");
-  xQueueSend(netJobQ, &m, 0);
+  return xQueueSend(netJobQ, &m, 0) == pdTRUE;
+}
+
+// 仅主循环调用：受理成功才标记"刷新中"并记录尝试时间（调度据此计节奏）
+inline bool requestWeatherFetch(const char* city, const char* disp) {
+  if (!netRequestJob(NetJob::FETCH_WEATHER, city, disp)) return false;
+  wx.phase = WeatherPhase::FETCHING;
+  wx.lastFetchTryMs = millis();
+  return true;
 }
 
 inline void netInit() {
@@ -197,10 +235,8 @@ inline void exitPortal() {
 
 inline void onWifiReady() {
   configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
-  struct tm t;
-  net.timeValid = getLocalTime(&t, 10000);   // 至多阻塞 10s，仅连接成功瞬间发生
-  if (!net.timeValid) Serial.println("NTP 同步失败");
-  netRequestJob(NetJob::FETCH_WEATHER, cfg.city, cfg.disp);
+  // 不阻塞等 NTP：对时由主循环每秒 getLocalTime 探测置位 net.timeValid；
+  // 证书有效期校验依赖系统时间，首次天气拉取由主循环在 timeValid 后触发
   uiDirty = true;
 }
 
@@ -242,6 +278,10 @@ static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
   WiFi.scanNetworks(true);               // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
   connStep = ConnStep::SCANNING;
   net.phase = WifiPhase::SCANNING;
+  if (saveOnOk) {                        // 仅网页换网登记操作凭据，前端据此轮询结果
+    net.op = WifiOp::SWITCHING;
+    snprintf(net.opSsid, sizeof(net.opSsid), "%s", connReq.ssid);
+  }
   snprintf(net.msg, sizeof(net.msg), "扫描 %s...", connReq.ssid);
 }
 
@@ -254,20 +294,24 @@ static void connFinish(bool ok) {
     if (connReq.saveOnOk) {              // 验证成功才提交 NVS
       snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", connReq.ssid);
       snprintf(cfg.pass, sizeof(cfg.pass), "%s", connReq.pass);
-      saveConfig(cfg);
+      if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "已联网但配置保存失败");
     }
-    if (net.portal) { exitPortal(); server.begin(); }
+    if (net.portal) exitPortal();
+    server.begin();                      // 直接 STA / AP→STA / STA 换网 统一：接口就绪即起服务
+    if (connReq.saveOnOk) net.op = WifiOp::OK;
     onWifiReady();
     return;
   }
   Serial.printf("[连接失败 status=%d]\n", WiFi.status());
   // 网页换网失败：立即回连原网络（候选凭据未写入 NVS，旧配置完好）
   if (connReq.saveOnOk && !net.portal) {
+    net.op = WifiOp::FAIL;
     connStart(cfg.ssid, cfg.pass, 8000, false, false);
     return;
   }
   net.phase = WifiPhase::OFFLINE;
   snprintf(net.msg, sizeof(net.msg), "连接 %s 失败", connReq.ssid);
+  if (connReq.saveOnOk) net.op = WifiOp::FAIL;
   if (net.portal) enterAPMode();         // 失败恢复热点，手机可重连重试
 }
 
@@ -300,8 +344,9 @@ static void connTick() {
   }
 }
 
-// 仅开机使用：同步等待状态机走完（开机画面本来就阻塞，与原版一致）
-inline bool connRunBlocking(uint32_t timeoutMs) {
+// 仅开机使用：发起连接并同步等待状态机走完（开机画面本来就阻塞，与原版一致）
+inline bool connRunBlocking(const char* ssid, const char* pass, uint32_t timeoutMs) {
+  connStart(ssid, pass, timeoutMs, false, false);
   uint32_t t0 = millis();
   while (connBusy() && millis() - t0 < timeoutMs + 15000) { connTick(); delay(20); }
   return net.phase == WifiPhase::ONLINE;

@@ -1,10 +1,9 @@
 #pragma once
 // ============ 共享应用状态：跨模块数据的唯一定义点 ============
 // 单写者约定（谁写、谁读，一眼看清）：
-//   cfg      —— 只由主循环上下文写（Web 处理器 / 应用定位结果 / 连接成功提交）；网络任务只读快照
-//   wx       —— 只由网络任务写（临界区成组提交 + seq 序号）；主循环只读
-//   net      —— 只由主循环上下文写（WiFi 状态机 / NTP）；显示层只读
-//   uiDirty  —— 置位者：net/app；消费者：主循环
+//   cfg/wx/net —— 只由主循环上下文写（Web 处理器 / 状态机 / 结果提交）；
+//                 网络 FreeRTOS 任务只做 I/O，经队列收活、经结果槽回传，绝不直接写共享结构
+//   uiDirty    —— 置位者：net/app；消费者：主循环
 #include <Arduino.h>
 #include <time.h>
 #include <WebServer.h>
@@ -25,27 +24,32 @@ struct AppConfig {
 };
 extern AppConfig cfg;
 
-// 天气数据：显式区分 请求中 / 成功 / 失败 与 最后一次成功数据
+// 天气：显式拆开「最近有效数据」与「最近一次尝试」——
+// 刷新中/失败保留上次成功值（显示与场景继续用旧数据），调度按最近尝试结果决定节奏
 enum class WeatherPhase : uint8_t { EMPTY, FETCHING, OK, FAILED };
 struct WeatherState {
-  WeatherPhase phase    = WeatherPhase::EMPTY;
-  char     text[24]     = "--";
+  WeatherPhase phase = WeatherPhase::EMPTY;  // 最近一次尝试的结果
+  char     text[24]   = "--";                // ↓ 最近有效数据（hasData 才可信）
   int      temp = 0, code = 0;
-  char     city[40]     = "湘潭";
-  char     err[16]      = "";              // FAILED 时的原因
-  time_t   lastFetchT   = 0;               // 最后一次成功时间（显示"更新 HH:MM"）
-  uint32_t lastFetchTryMs = 0;             // 最后一次尝试时间（刷新调度用）
-  uint32_t seq = 0;                        // 每次提交 +1，主循环据此感知变化
+  char     city[40]   = "湘潭";
+  bool     hasData    = false;
+  time_t   lastFetchT = 0;                   // 最后一次成功时间（显示"更新 HH:MM"）
+  char     err[16]    = "";                  // 最近一次失败原因
+  uint32_t lastFetchTryMs = 0;               // 最近一次尝试时间（刷新调度用）
 };
 extern WeatherState wx;
 
-// 网络连接状态（WiFi 状态机驱动）
+// 网络：phase = 连接状态机现状；op = 网页换网操作凭据（前端轮询结果用，
+// 与整机在线状态区分——回连旧网成功不等于新网连接成功）
 enum class WifiPhase : uint8_t { OFFLINE, SCANNING, CONNECTING, ONLINE };
+enum class WifiOp : uint8_t { NONE, SWITCHING, OK, FAIL };
 struct NetState {
   WifiPhase phase     = WifiPhase::OFFLINE;
-  bool      portal    = false;             // 配网模式
+  WifiOp    op        = WifiOp::NONE;
+  char      opSsid[CFG_SSID_LEN] = "";       // 正在/刚换的目标网络
+  bool      portal    = false;               // 配网模式
   bool      timeValid = false;
-  char      msg[48]   = "";                // 面向用户的网络状态提示
+  char      msg[48]   = "";                  // 面向用户的网络状态提示
 };
 extern NetState net;
 

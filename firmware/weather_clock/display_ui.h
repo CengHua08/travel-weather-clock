@@ -23,20 +23,22 @@ void drawWeatherPanel() {
   }
   paintSkyRect(196, 0, 124, 200);
   tft.fillRect(192, 0, 2, 192, C_DIM);
-  drawCNTextT(tft, 204, 10, wx.city, gFg);
-  drawCNTextT(tft, 204, 34, wx.text, gFg);
-  if (wx.phase == WeatherPhase::OK) {
+  drawCNTextT(tft, 204, 10, wx.hasData ? wx.city : cfg.disp, gFg);
+  drawCNTextT(tft, 204, 34, wx.hasData ? wx.text : "--", gFg);
+  if (wx.hasData) {
     tft.setFont(&lgfx::fonts::Font6);
     tft.setTextColor(C_WARN);
     tft.setCursor(204, 62);
     tft.printf("%d", wx.temp);
     int w = tft.textWidth(String(wx.temp).c_str());
     drawCNTextT(tft, 204 + w + 6, 70, "℃", C_WARN);
-  } else {
-    const char* tip = wx.phase == WeatherPhase::FETCHING ? "获取中"
-                    : wx.phase == WeatherPhase::FAILED  ? wx.err : "--";
-    drawCNTextT(tft, 204, 62, tip, C_WARN);
   }
+  // 最近一次尝试状态用小字提示，不遮已有效的数据
+  paintSkyRect(204, 100, 116, 18);
+  if (wx.phase == WeatherPhase::FETCHING)
+    drawCNTextT(tft, 204, 100, wx.hasData ? "刷新中" : "获取中", C_WARN);
+  else if (wx.phase == WeatherPhase::FAILED && wx.err[0])
+    drawCNTextT(tft, 204, 100, wx.err, C_WARN);
 }
 
 // ============ 大时钟（左上）============
@@ -86,7 +88,7 @@ void drawStatus() {
   }
   tft.fillRect(0, 214, 320, 26, gGround);
   char buf[40];
-  if (wx.phase == WeatherPhase::OK && wx.lastFetchT) {
+  if (wx.hasData && wx.lastFetchT) {
     struct tm ft;
     localtime_r(&wx.lastFetchT, &ft);
     char tbuf[8];
@@ -139,8 +141,8 @@ void drawOled() {
            (unsigned long)(ESP.getFreeHeap() / 1024));
   drawCNText(oled, 0, 32, b, TFT_WHITE, TFT_BLACK);
   snprintf(b, sizeof(b), "天气 %-12s %3dC",
-           wx.phase == WeatherPhase::OK ? wx.text : "--",
-           wx.phase == WeatherPhase::OK ? wx.temp : -99);
+           wx.hasData ? wx.text : "--",
+           wx.hasData ? wx.temp : -99);
   drawCNText(oled, 0, 48, b, TFT_WHITE, TFT_BLACK);
 }
 

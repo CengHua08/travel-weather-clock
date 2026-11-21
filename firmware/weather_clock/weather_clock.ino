@@ -4,7 +4,7 @@
 //
 // 模块划分（本文件只做对象定义、初始化与调度）：
 //   app_state.h    共享状态结构 + 单写者约定
-//   config_store.h 配置 NVS 读写
+//   config_store.h 配置 NVS 读写（返回持久化结果）
 //   display_panel.h双屏硬件对象与初始化
 //   cn_draw.h      中文字模绘制
 //   scene_engine.h 场景调色板/底图/粒子
@@ -61,7 +61,8 @@ void setup() {
       Serial.printf("[WiFi事件] 获得IP %s\n", WiFi.localIP().toString().c_str());
   });
 
-  if (connRunBlocking(12000)) {  // 开机连网（与运行期共用同一状态机）
+  // 开机连网：发起连接（状态机）→ 同步等待 → 失败进配网。开机/网页换网/自愈共用同一状态机
+  if (connRunBlocking(cfg.ssid, cfg.pass, 12000)) {
     updateScene(true);           // 渲染场景底图（内含文字补画）
     drawOled();
   } else {
@@ -76,20 +77,27 @@ void loop() {
   server.handleClient();         // 非阻塞：连接与天气都在别处推进，动画不再被卡停
   connTick();                    // WiFi 状态机（异步扫描 + 轮询连接）
 
+  // 天气结果落地：任务回传完整结果，这里统一提交 wx 并立即重绘（主循环是唯一写者）
+  WeatherUpdate u;
+  if (pollWeatherUpdate(u)) {
+    commitWeatherUpdate(u);
+    if (!net.portal) { drawWeatherPanel(); drawStatus(); }
+  }
+
   // 领取定位结果（网络任务不写 cfg，由这里落盘）
   NetResult r;
   if (pollNetResult(r)) {
     if (r.ok) {
       snprintf(cfg.city, sizeof(cfg.city), "%s", r.city);
       snprintf(cfg.disp, sizeof(cfg.disp), "%s", r.city);
-      saveConfig(cfg);
-      netRequestJob(NetJob::FETCH_WEATHER, cfg.city, cfg.disp);
+      if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "定位成功但保存失败");
+      requestWeatherFetch(cfg.city, cfg.disp);
     } else {
       snprintf(net.msg, sizeof(net.msg), "定位失败，稍后重试");
     }
   }
 
-  // 1Hz 节拍：时钟/昼夜/整点对时
+  // 1Hz 节拍：时钟/昼夜/整点对时（NTP 异步：net.timeValid 在这里首次置位）
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
@@ -110,25 +118,22 @@ void loop() {
     drawOled();                  // 每 1s 刷新状态屏（配网/离线模式也要刷）
   }
 
-  // 天气结果落地：网络任务每提交一次 seq+1，这里感知后补画面板（不再有全局脏写）
-  static uint32_t lastWxSeq = 0;
-  if (wx.seq != lastWxSeq) {
-    lastWxSeq = wx.seq;
-    if (!net.portal) { drawWeatherPanel(); drawStatus(); }
+  // 天气拉取：首次等 NTP（证书有效期校验依赖系统时钟）；
+  // 之后按最近一次尝试结果定节奏——成功 10 分钟 / 失败 30 秒；刷新中不重复排
+  if (net.phase == WifiPhase::ONLINE && !net.portal && net.timeValid) {
+    if (wx.phase == WeatherPhase::EMPTY ||
+        (wx.phase != WeatherPhase::FETCHING &&
+         millis() - wx.lastFetchTryMs > (wx.phase == WeatherPhase::OK ? 600000UL : 30000UL))) {
+      requestWeatherFetch(cfg.city, cfg.disp);
+    }
   }
 
-  // 每 10 分钟刷新天气；失败 30 秒重试（调度按任务里的 lastFetchTryMs 计）
-  if (net.phase == WifiPhase::ONLINE && !net.portal &&
-      millis() - wx.lastFetchTryMs > (wx.phase == WeatherPhase::OK ? 600000UL : 30000UL)) {
-    netRequestJob(NetJob::FETCH_WEATHER, cfg.city, cfg.disp);
-  }
-
-  // 配网模式下每 2 分钟自动重试已存热点（手机热点省电被关后可自愈）
+  // 配网模式下每 2 分钟自动重试已存热点（keepAP：重试期间热点保持可用，手机不掉线）
   static uint32_t lastPortalRetry = 0;
   if (net.portal && !connBusy() && millis() - lastPortalRetry >= 120000) {
     lastPortalRetry = millis();
     Serial.println("配网模式: 重试已存热点...");
-    connStart(cfg.ssid, cfg.pass, 8000, false, false);   // 成功后 connFinish 自动退配网
+    connStart(cfg.ssid, cfg.pass, 8000, true, false);   // 成功后 connFinish 自动退配网
   }
 
   // 云漂移：每 2s 整场重绘（renderScene 内含文字补画）

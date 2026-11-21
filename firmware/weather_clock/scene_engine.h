@@ -192,7 +192,7 @@ void updateScene(bool force) {
   if (net.timeValid && getLocalTime(&t, 0)) night = (t.tm_hour >= 18 || t.tm_hour < 6);
   Scene want = SC_OVERCAST;
   if (night) want = SC_NIGHT;
-  else if (wx.phase != WeatherPhase::OK) want = SC_CLOUDY;
+  else if (!wx.hasData) want = SC_CLOUDY;   // 有历史数据就用旧数据驱动场景（刷新中/失败不清）
   else if (strstr(wx.text, "雪")) want = SC_SNOW;
   else if (strstr(wx.text, "雨")) want = SC_RAIN;
   else if (strstr(wx.text, "云")) want = SC_CLOUDY;

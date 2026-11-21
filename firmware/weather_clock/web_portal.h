@@ -66,16 +66,17 @@ $('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';
 let m=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');
 if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;}catch(e){}}
 async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
-async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?'已保存，正在刷新天气':'失败: '+(r.msg||''));st()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
-async function setBright(){$('brv').textContent=$('br').value+'%';await post('/api/bright',{v:$('br').value})}
+async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
 if(!r.ok)return alert(r.msg||'请求失败');
-alert('正在后台连接，结果会显示在状态栏');watchWifi()}
-async function watchWifi(){const t=setInterval(async()=>{try{const d=await(await fetch('/api/status')).json();
-if(d.wifiPhase=='online'){clearInterval(t);alert('已连接，IP '+d.ip);st()}
-else if(d.wifiPhase=='offline'){clearInterval(t);alert('连接失败，已保留原WiFi配置');st()}}catch(e){}},1500)}
+alert('正在后台连接 '+$('ssid').value+'，结果会弹窗提示');watchWifi()}
+async function watchWifi(){let n=0;const t=setInterval(async()=>{try{const d=await(await fetch('/api/status')).json();
+if(d.wifiOp=='ok'){clearInterval(t);alert('已连接 '+d.wifiOpSsid+'，IP '+d.ip);st()}
+else if(d.wifiOp=='fail'){clearInterval(t);alert('连接 '+d.wifiOpSsid+' 失败，已保留原WiFi配置');st()}
+else if(++n>20){clearInterval(t);alert('连接超时，请稍后查看状态栏');st()}}catch(e){}},1500)}
 async function scan(){const r=await fetch('/api/scan');const d=await r.json();
 const sel=$('ssidSel');sel.textContent='';
 if(d.scanning){const o=document.createElement('option');o.textContent='扫描中...';sel.appendChild(o);setTimeout(scan,1000);return}
@@ -100,13 +101,30 @@ inline void sendResult(int code, bool ok, const char* msg, const char* ip, const
   server.send(code, "application/json", out);
 }
 
-const char* wifiPhaseStr() {
-  if (net.portal) return "portal";
+const char* wifiPhaseStr() {   // 连接状态机现状；配网模式由 mode 字段表达，不遮蔽真实状态
   switch (net.phase) {
     case WifiPhase::ONLINE:     return "online";
     case WifiPhase::CONNECTING: return "connecting";
     case WifiPhase::SCANNING:   return "scanning";
     default:                    return "offline";
+  }
+}
+
+const char* wifiOpStr() {      // 网页换网操作凭据：none/switching/ok/fail
+  switch (net.op) {
+    case WifiOp::SWITCHING: return "switching";
+    case WifiOp::OK:        return "ok";
+    case WifiOp::FAIL:      return "fail";
+    default:                return "none";
+  }
+}
+
+const char* wxPhaseStr() {
+  switch (wx.phase) {
+    case WeatherPhase::FETCHING: return "fetching";
+    case WeatherPhase::OK:       return "ok";
+    case WeatherPhase::FAILED:   return "failed";
+    default:                     return "empty";
   }
 }
 
@@ -118,11 +136,15 @@ void setupServerRoutes() {
     doc["mode"]   = net.portal ? "ap" : "sta";
     doc["online"] = (net.phase == WifiPhase::ONLINE && !net.portal);
     doc["wifiPhase"] = wifiPhaseStr();
+    doc["wifiOp"]    = wifiOpStr();
+    doc["wifiOpSsid"] = net.opSsid;
+    doc["wxPhase"] = wxPhaseStr();
+    doc["wxErr"] = wx.err;
     doc["netMsg"] = net.msg;
     doc["city"]   = cfg.city;
     doc["disp"]   = cfg.disp;
-    doc["weather"] = wx.phase == WeatherPhase::OK ? wx.text : "--";
-    doc["temp"]   = wx.phase == WeatherPhase::OK ? wx.temp : -99;
+    doc["weather"] = wx.hasData ? wx.text : "--";
+    doc["temp"]   = wx.hasData ? wx.temp : -99;
     doc["bright"] = cfg.bright;
     doc["rssi"]   = WiFi.RSSI();
     doc["ip"]     = net.portal ? WiFi.softAPIP().toString()
@@ -133,7 +155,7 @@ void setupServerRoutes() {
     snprintf(ub, sizeof(ub), "%02lu:%02lu:%02lu",
              (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
     doc["up"] = ub;
-    if (wx.phase == WeatherPhase::OK && wx.lastFetchT) {
+    if (wx.hasData && wx.lastFetchT) {
       struct tm ft; localtime_r(&wx.lastFetchT, &ft);
       char fb[8]; strftime(fb, sizeof(fb), "%H:%M", &ft);
       doc["lastUp"] = fb;
@@ -149,17 +171,18 @@ void setupServerRoutes() {
     if (d2.length() > 36) d2 = d2.substring(0, 36);
     snprintf(cfg.city, sizeof(cfg.city), "%s", c.c_str());
     snprintf(cfg.disp, sizeof(cfg.disp), "%s", d2.length() ? d2.c_str() : c.c_str());
-    saveConfig(cfg);
-    netRequestJob(NetJob::FETCH_WEATHER, cfg.city, cfg.disp);
-    sendResult(200, true, nullptr, nullptr, nullptr);
+    bool saved = saveConfig(cfg);
+    requestWeatherFetch(cfg.city, cfg.disp);
+    if (saved) sendResult(200, true, nullptr, nullptr, nullptr);
+    else sendResult(200, true, "城市已生效但NVS保存失败，重启后会丢失", nullptr, nullptr);
   });
 
   server.on("/api/bright", HTTP_POST, [] {
     int v = server.arg("v").toInt();
     if (v < 0 || v > 100) { sendResult(400, false, "0-100", nullptr, nullptr); return; }
     cfg.bright = v;
-    saveConfig(cfg);
     applyBrightness();
+    if (!saveConfig(cfg)) { sendResult(200, false, "亮度已生效但NVS保存失败，重启后会丢失", nullptr, nullptr); return; }
     sendResult(200, true, nullptr, nullptr, nullptr);
   });
 
@@ -191,8 +214,10 @@ void setupServerRoutes() {
     if (lastLocateMs && millis() - lastLocateMs < 60000) {
       sendResult(429, false, "定位过于频繁，请一分钟后再试", nullptr, nullptr); return;
     }
-    lastLocateMs = millis();
-    netRequestJob(NetJob::LOCATE, "", "");
+    if (!netRequestJob(NetJob::LOCATE, "", "")) {   // 受理必须确认：忙时不消费限流窗口
+      sendResult(429, false, "任务忙，请稍后再试", nullptr, nullptr); return;
+    }
+    lastLocateMs = millis();                        // 实际受理后才计时
     sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
   });
 
