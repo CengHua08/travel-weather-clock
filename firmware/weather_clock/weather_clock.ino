@@ -117,14 +117,16 @@ void loadConfig() {
   if (!cfgDisp[0])  snprintf(cfgDisp, sizeof(cfgDisp), "%s", cfgCity);
   Serial.printf("配置: ssid=%s city=%s disp=%s bright=%d\n", cfgSsid, cfgCity, cfgDisp, cfgBright);
 }
-void saveConfig() {
-  prefs.begin("wclock", false);
-  prefs.putString("ssid", cfgSsid);
-  prefs.putString("pass", cfgPass);
-  prefs.putString("city", cfgCity);
-  prefs.putString("disp", cfgDisp);
-  prefs.putUChar("bright", cfgBright);
+// 返回持久化是否成功；接口层据此提示"已保存/保存失败"，避免假成功（NVS 打开/写入都可能失败）
+bool saveConfig() {
+  if (!prefs.begin("wclock", false)) return false;
+  bool ok = prefs.putString("ssid", cfgSsid) == strlen(cfgSsid)
+         && prefs.putString("pass", cfgPass) == strlen(cfgPass)
+         && prefs.putString("city", cfgCity) == strlen(cfgCity)
+         && prefs.putString("disp", cfgDisp) == strlen(cfgDisp)
+         && prefs.putUChar("bright", cfgBright) == 1;
   prefs.end();
+  return ok;
 }
 
 void applyBrightness() {
@@ -346,7 +348,7 @@ bool autoLocate() {
             snprintf(cfgCity, sizeof(cfgCity), "%s", buf);
             snprintf(cfgDisp, sizeof(cfgDisp), "%s", buf);
             snprintf(wCity, sizeof(wCity), "%s", cfgDisp);
-            saveConfig();
+            if (!saveConfig()) Serial.println("定位城市NVS保存失败");
             ok = true;
             Serial.printf("定位成功: %s (adcode=%s)\n", buf, doc["adcode"] | "?");
           }
@@ -740,9 +742,8 @@ void exitPortal() {
 
 void onWifiReady() {
   configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
-  struct tm t;
-  timeValid = getLocalTime(&t, 10000);
-  if (!timeValid) Serial.println("NTP 同步失败");
+  // 不阻塞等 NTP：对时由 loop 每秒 getLocalTime 探测置位 timeValid；
+  // 证书有效期校验依赖系统时间，首次天气拉取由 pendingRefetch + timeValid 门控
   pendingRefetch = true;
   uiDirty = true;
 }
@@ -805,12 +806,12 @@ $('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').text
 $('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
 $('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';$('mode').textContent=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');}catch(e){}}
 async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
-async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?'已保存，正在刷新天气':'失败: '+(r.msg||''));st()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'定位到: '+r.city:'定位失败'+(r.msg?': '+r.msg:''));st()}
-async function setBright(){$('brv').textContent=$('br').value+'%';await post('/api/bright',{v:$('br').value})}
+async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
-alert(r.ok?'已连接 '+r.ip:'连接失败'+(r.msg?': '+r.msg:'，请检查名称密码后重试'));st()}
+alert(r.ok?('已连接 '+r.ip+(r.msg?' ('+r.msg+')':'')):'连接失败'+(r.msg?': '+r.msg:'，请检查名称密码后重试'));st()}
 async function scan(){const r=await fetch('/api/scan');const d=await r.json();
 const sel=$('ssidSel');sel.textContent='';
 const head=document.createElement('option');head.value='';head.textContent='— 共 '+d.length+' 个，点选 —';sel.appendChild(head);
@@ -871,17 +872,18 @@ void setupServerRoutes() {
     if (d2.length() > 36) d2 = d2.substring(0, 36);
     snprintf(cfgCity, sizeof(cfgCity), "%s", c.c_str());
     snprintf(cfgDisp, sizeof(cfgDisp), "%s", d2.length() ? d2.c_str() : c.c_str());
-    saveConfig();
+    bool saved = saveConfig();
     pendingRefetch = true;
-    sendResult(200, true, nullptr, nullptr, nullptr);
+    if (saved) sendResult(200, true, nullptr, nullptr, nullptr);
+    else sendResult(200, true, "城市已生效但NVS保存失败，重启后会丢失", nullptr, nullptr);
   });
 
   server.on("/api/bright", HTTP_POST, [] {
     int v = server.arg("v").toInt();
     if (v < 0 || v > 100) { sendResult(400, false, "0-100", nullptr, nullptr); return; }
     cfgBright = v;
-    saveConfig();
     applyBrightness();
+    if (!saveConfig()) { sendResult(200, false, "亮度已生效但NVS保存失败，重启后会丢失", nullptr, nullptr); return; }
     sendResult(200, true, nullptr, nullptr, nullptr);
   });
 
@@ -897,10 +899,11 @@ void setupServerRoutes() {
     if (ok) {
       snprintf(cfgSsid, sizeof(cfgSsid), "%s", candSsid);
       snprintf(cfgPass, sizeof(cfgPass), "%s", candPass);
-      saveConfig();
+      bool saved = saveConfig();
       if (portalMode) { exitPortal(); server.begin(); onWifiReady(); }
       else onWifiReady();
-      sendResult(200, true, nullptr, WiFi.localIP().toString().c_str(), nullptr);
+      sendResult(200, true, saved ? nullptr : "已连接但NVS保存失败，重启后需重新配置",
+                 WiFi.localIP().toString().c_str(), nullptr);
     } else {
       if (portalMode) enterAPMode();                               // 恢复热点，旧凭据未动，可重试
       else tryConnect(cfgSsid, cfgPass, 6000, false);              // 回连原网络，恢复联网
@@ -997,11 +1000,8 @@ void setup() {
     server.begin();        // STA 网络接口已就绪，安全
     onWifiReady();
     updateScene(true);     // 渲染场景底图（内含文字补画）
-    fetchWeather();
-    drawWeatherPanel();
-    drawStatus();
     drawOled();
-    pendingRefetch = false;   // setup 已直接拉取，避免 loop 再补一次重复请求
+    // 首次天气拉取由 loop 在 NTP 同步（timeValid）后执行——证书有效期校验依赖系统时间
   } else {
     Serial.println("WiFi: FAIL, 进入配网模式");
     startPortal();
@@ -1032,22 +1032,23 @@ void loop() {
     drawOled();   // 每 1s 刷新状态屏（配网/离线模式也要刷）
   }
 
-  if (pendingRefetch && wifiReady && !portalMode) {
+  if (pendingRefetch && wifiReady && !portalMode && timeValid) {   // 时钟就绪才拉：证书校验依赖系统时间
     pendingRefetch = false;
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
   }
 
-  // 每 10 分钟刷新天气；失败 30 秒重试
-  if (wifiReady && !portalMode && millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
+  // 每 10 分钟刷新天气；失败 30 秒重试；时钟未同步前不拉（证书校验依赖系统时间）
+  if (wifiReady && !portalMode && timeValid &&
+      millis() - lastFetchTryMs > (weatherReady ? 600000UL : 30000UL)) {
     if (fetchWeather()) { drawWeatherPanel(); drawStatus(); }
   }
 
-  // 配网模式下每 2 分钟自动重试已存热点（手机热点省电被关后可自愈）
+  // 配网模式下每 2 分钟自动重试已存热点（keepAP：重试期间热点保持可用，手机不掉线）
   static uint32_t lastPortalRetry = 0;
   if (portalMode && millis() - lastPortalRetry >= 120000) {
     lastPortalRetry = millis();
     Serial.println("配网模式: 重试已存热点...");
-    if (tryConnect(cfgSsid, cfgPass, 8000, false)) {
+    if (tryConnect(cfgSsid, cfgPass, 8000, true)) {
       exitPortal();
       server.begin();      // STA 网络接口就绪后重新监听
       onWifiReady();
