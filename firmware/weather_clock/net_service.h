@@ -13,9 +13,11 @@
 #include <freertos/queue.h>
 #include "app_state.h"
 #include "config_store.h"
+#include "root_ca.h"
 #include "display_ui.h"
 
 static const char API_KEY[] = "YOUR_SENIVERSE_KEY";   // 心知天气（提交附件前换 key）
+static const char AMAP_KEY[] = "YOUR_AMAP_KEY";   // 高德Web服务：IP定位免费档5000次/日、QPS3（提交附件前脱敏）
 
 inline String urlEncode(const char* s) {
   String out; char b[4];
@@ -75,7 +77,7 @@ static void doFetchWeather(const NetJobMsg& job) {
   commitWx(w);
 
   bool ok = false;
-  WiFiClientSecure sec; sec.setInsecure();
+  WiFiClientSecure sec; sec.setCACert(ROOT_CA_DIGICERT_G2);   // 根证书校验防中间人；有效期检查依赖系统时间，onWifiReady 已保证 NTP 先行
   HTTPClient http;
   String url = String("https://api.seniverse.com/v3/weather/now.json?key=") + API_KEY +
                "&location=" + urlEncode(job.city) + "&language=zh-Hans&unit=c";
@@ -108,24 +110,43 @@ static void doFetchWeather(const NetJobMsg& job) {
   commitWx(w);
 }
 
+// 高德 IP 定位（HTTPS+根证书校验）。免费档 5000次/日、QPS3，Web 层另有 60s 限流。
+// 仅解析结果经 NetResult 回传主循环落盘 cfg（任务不写 cfg）。仅 IPv4、不解析国外 IP；
+// city 为空数组（直辖市/解析失败）回退 province，"局域网"视为失败。
 static void doLocate() {
   NetResult r; r.ok = false; r.city[0] = 0;
+  WiFiClientSecure sec; sec.setCACert(ROOT_CA_GLOBALSIGN_R3);
   HTTPClient http;
-  http.begin("http://ip-api.com/json/?lang=zh-CN");
-  http.setTimeout(8000);
-  int code = http.GET();
-  if (code == 200) {
-    JsonDocument doc;
-    if (!deserializeJson(doc, http.getString().c_str())) {
-      JsonVariant vc = doc["city"];
-      if (!vc.isNull()) {
-        const char* city = vc.as<const char*>();
-        if (city[0] && strlen(city) <= 20) { snprintf(r.city, sizeof(r.city), "%s", city); r.ok = true; }
+  String url = String("https://restapi.amap.com/v3/ip?key=") + AMAP_KEY + "&output=json";
+  if (http.begin(sec, url)) {
+    http.setTimeout(8000);
+    int code = http.GET();
+    if (code == 200) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, http.getString().c_str())) {
+        const char* info = doc["info"] | "?";
+        const char* infocode = doc["infocode"] | "?";
+        if (strcmp(doc["status"] | "", "1") == 0) {
+          JsonVariant vc = doc["city"];
+          const char* city = vc.is<const char*>() ? vc.as<const char*>() : nullptr;
+          if (!city || !city[0]) {
+            JsonVariant vp = doc["province"];
+            city = vp.is<const char*>() ? vp.as<const char*>() : nullptr;
+          }
+          if (city && city[0] && strcmp(city, "局域网") != 0) {
+            char buf[24];
+            snprintf(buf, sizeof(buf), "%s", city);
+            size_t n = strlen(buf);
+            if (n >= 3 && strcmp(buf + n - 3, "市") == 0) buf[n - 3] = 0;   // 去"市"后缀，与手填格式一致
+            if (buf[0] && strlen(buf) <= 20) { snprintf(r.city, sizeof(r.city), "%s", buf); r.ok = true; }
+          }
+        }
+        if (!r.ok) Serial.printf("定位失败: info=%s infocode=%s\n", info, infocode);   // 10003=配额超限 10001=key无效
       }
-    }
-  }
-  http.end();
-  Serial.printf("定位 %s HTTP%d\n", r.ok ? "OK" : "失败", code);
+    } else Serial.printf("定位 HTTP %d\n", code);
+    http.end();
+  } else Serial.println("定位: 连接失败");
+  Serial.printf("定位 %s\n", r.ok ? "OK" : "失败");
   postNetResult(r);
 }
 

@@ -187,6 +187,11 @@ void setupServerRoutes() {
   // 异步定位：后台任务跑，结果由主循环落盘后自动出现在 /api/status
   server.on("/api/locate", HTTP_POST, [] {
     if (net.phase != WifiPhase::ONLINE || net.portal) { sendResult(400, false, "无网络，先连接WiFi", nullptr, nullptr); return; }
+    static uint32_t lastLocateMs = 0;               // 高德免费档限流保护：60s 最小间隔
+    if (lastLocateMs && millis() - lastLocateMs < 60000) {
+      sendResult(429, false, "定位过于频繁，请一分钟后再试", nullptr, nullptr); return;
+    }
+    lastLocateMs = millis();
     netRequestJob(NetJob::LOCATE, "", "");
     sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
   });
