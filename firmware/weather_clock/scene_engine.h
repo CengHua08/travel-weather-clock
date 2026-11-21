@@ -185,6 +185,9 @@ void renderScene() {
   redrawText();   // 场景重绘会盖掉文字，紧跟着补画
 }
 
+// 场景预览覆盖（演示用）：>=0 强制选择对应场景，-1 恢复天气/昼夜自动联动
+int sceneOverride = -1;
+
 // 天气/昼夜 → 场景选择
 void updateScene(bool force) {
   bool night = false;
@@ -197,6 +200,7 @@ void updateScene(bool force) {
   else if (strstr(wx.text, "雨")) want = SC_RAIN;
   else if (strstr(wx.text, "云")) want = SC_CLOUDY;
   else if (strstr(wx.text, "晴")) want = SC_SUNNY;
+  if (sceneOverride >= 0) want = (Scene)sceneOverride;   // 手动预览优先
   if (force || want != curScene) {
     curScene = want;
     applyPalette();

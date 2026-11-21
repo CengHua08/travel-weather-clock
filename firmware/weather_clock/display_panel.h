@@ -54,8 +54,18 @@ public:
 extern LGFX tft;
 extern LGFX_OLED oled;
 
+// 夜间自动调光（时间驱动近似，零硬件）：22:00-6:00 生效亮度 = min(手动值, 40)。
+// SHT35/BH1750 就位后由此处改为光照策略驱动（预留传感器升级点）
+inline uint8_t effectiveBright() {
+  uint8_t v = cfg.bright;
+  struct tm t;
+  if (net.timeValid && getLocalTime(&t, 0) && (t.tm_hour >= 22 || t.tm_hour < 6))
+    v = v < 40 ? v : 40;
+  return v;
+}
+
 inline void applyBrightness() {
-  uint8_t duty = cfg.bright * 255 / 100;   // Q2 低边驱动：duty 越大越亮
+  uint8_t duty = effectiveBright() * 255 / 100;   // Q2 低边驱动：duty 越大越亮
   ledcWrite(18, duty);
 }
 

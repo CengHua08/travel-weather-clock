@@ -32,12 +32,25 @@ inline String urlEncode(const char* s) {
   return out;
 }
 
+// HTTPClient 负数错误码 → 可读短词（面板小字与串口日志用）
+inline const char* httpErrStr(int code) {
+  switch (code) {
+    case -1:  return "连接被拒";
+    case -4:  return "未连接";
+    case -5:  return "连接中断";
+    case -8:  return "内存不足";
+    case -11: return "读超时";
+    default:  return "网络错误";
+  }
+}
+
 // ============ 后台任务：天气 / 定位（只做 I/O）============
 enum class NetJob : uint8_t { FETCH_WEATHER, LOCATE };
 struct NetJobMsg {
   NetJob type;
   char   city[CFG_CITY_LEN];   // 任务快照：避免与主循环写 cfg 竞争
   char   disp[CFG_DISP_LEN];
+  uint32_t ver;                // 入队时的 cfgVer：结果带回用于判过期（R3）
 };
 // 定位结果：任务不写 cfg，由主循环领取后落盘
 struct NetResult { bool ok; char city[CFG_CITY_LEN]; };
@@ -48,6 +61,7 @@ struct WeatherUpdate {
   int  temp, code;
   char city[CFG_DISP_LEN];     // 显示名快照（来自任务参数）
   char err[16];
+  uint32_t ver;                // 入队时的 cfgVer
 };
 
 static QueueHandle_t netJobQ = nullptr;
@@ -90,9 +104,13 @@ inline bool pollWeatherUpdate(WeatherUpdate& out) {   // 主循环调用
   return av;
 }
 
-// 仅主循环调用（wx 唯一写者 = 主循环，无需临界区）：提交一份完整天气结果
-// 失败只更新尝试状态，已有效的旧数据（text/temp/city/lastFetchT）原样保留
-inline void commitWeatherUpdate(const WeatherUpdate& u) {
+// 仅主循环调用（wx 唯一写者 = 主循环，无需临界区）：提交一份完整天气结果。
+// 返回 false = 结果已过期（请求在途时城市被更改）：调用方应丢弃并为当前配置补发刷新
+inline bool commitWeatherUpdate(const WeatherUpdate& u) {
+  if (u.ver != cfgVer) {
+    Serial.printf("[天气] 丢弃过期结果 (%s)\n", u.city);
+    return false;
+  }
   wx.phase = u.ok ? WeatherPhase::OK : WeatherPhase::FAILED;
   if (u.ok) {
     snprintf(wx.text, sizeof(wx.text), "%s", u.text);
@@ -105,11 +123,13 @@ inline void commitWeatherUpdate(const WeatherUpdate& u) {
   } else {
     snprintf(wx.err, sizeof(wx.err), "%s", u.err);
   }
+  return true;
 }
 
 static void doFetchWeather(const NetJobMsg& job) {
   WeatherUpdate u;
   u.ok = false; u.text[0] = 0; u.temp = 0; u.code = 0; u.err[0] = 0;
+  u.ver = job.ver;
   snprintf(u.city, sizeof(u.city), "%s", job.disp);
   WiFiClientSecure sec; sec.setCACert(ROOT_CA_DIGICERT_G2);   // 根证书校验防中间人；有效期检查依赖系统时间
   HTTPClient http;
@@ -132,7 +152,8 @@ static void doFetchWeather(const NetJobMsg& job) {
       } else snprintf(u.err, sizeof(u.err), "JSON解析失败");
     } else {
       Serial.printf("天气 HTTP %d\n", code);
-      snprintf(u.err, sizeof(u.err), "HTTP%d", code);
+      if (code < 0) snprintf(u.err, sizeof(u.err), "%s", httpErrStr(code));
+      else snprintf(u.err, sizeof(u.err), "HTTP%d", code);
     }
     http.end();
   } else snprintf(u.err, sizeof(u.err), "连接失败");
@@ -193,6 +214,7 @@ inline bool netRequestJob(NetJob type, const char* city, const char* disp) {
   if (!netJobQ) return false;
   NetJobMsg m;
   m.type = type;
+  m.ver = cfgVer;              // 入队即绑定当前配置版本（R3：过期结果在提交时丢弃）
   snprintf(m.city, sizeof(m.city), "%s", city ? city : "");
   snprintf(m.disp, sizeof(m.disp), "%s", disp ? disp : "");
   return xQueueSend(netJobQ, &m, 0) == pdTRUE;
@@ -262,6 +284,11 @@ struct ConnReq {
 };
 static ConnStep connStep = ConnStep::IDLE;
 static ConnReq  connReq;
+// 运行期自愈状态（仅主循环 connTick 推进）：
+//   ONLINE 失联持续 10s → 主动重连；曾联网后 OFFLINE → 30s 统一重试
+static uint32_t dropSinceMs = 0;
+static uint32_t lastReconnMs = 0;
+static bool     netWasUp = false;
 
 inline bool connBusy() { return connStep != ConnStep::IDLE; }
 
@@ -273,6 +300,7 @@ static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
   connReq.saveOnOk = saveOnOk;
   connReq.t0 = millis();
   connReq.timeoutMs = timeoutMs;
+  dropSinceMs = 0;
   WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
   WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
   WiFi.scanNetworks(true);               // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
@@ -289,6 +317,8 @@ static void connFinish(bool ok) {
   connStep = ConnStep::IDLE;
   if (ok) {
     net.phase = WifiPhase::ONLINE;
+    netWasUp = true;
+    net.msg[0] = 0;
     net.msg[0] = 0;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
     if (connReq.saveOnOk) {              // 验证成功才提交 NVS
@@ -316,6 +346,27 @@ static void connFinish(bool ok) {
 }
 
 static void connTick() {
+  // 运行期自愈（非配网、状态机空闲时）：掉线不再让 phase 卡在 ONLINE 撒谎
+  if (connStep == ConnStep::IDLE && !net.portal) {
+    if (net.phase == WifiPhase::ONLINE) {
+      if (WiFi.status() == WL_CONNECTED) {
+        dropSinceMs = 0;
+      } else if (!dropSinceMs) {
+        dropSinceMs = millis();          // 开始计失联时长（给 SDK 自动重连 10s 宽限）
+      } else if (millis() - dropSinceMs >= 10000) {
+        dropSinceMs = 0;
+        Serial.println("[网络] ONLINE 失联 10s，发起重连");
+        connStart(cfg.ssid, cfg.pass, 10000, false, false);
+        return;
+      }
+    } else if (net.phase == WifiPhase::OFFLINE && netWasUp &&
+               millis() - lastReconnMs >= 30000) {   // 曾联网后掉线：30s 统一重试
+      lastReconnMs = millis();
+      Serial.println("[网络] 离线 30s，重试连接");
+      connStart(cfg.ssid, cfg.pass, 10000, false, false);
+      return;
+    }
+  }
   if (connStep == ConnStep::SCANNING) {
     int n = WiFi.scanComplete();
     if (n == WIFI_SCAN_RUNNING && millis() - connReq.t0 < 12000) return;   // 扫描中（12s 上限）

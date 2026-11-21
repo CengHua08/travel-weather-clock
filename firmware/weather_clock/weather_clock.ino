@@ -30,6 +30,7 @@
 AppConfig    cfg;
 WeatherState wx;
 NetState     net;
+uint32_t     cfgVer = 0;   // 城市/显示名每变更一次 +1（天气任务版本绑定，见 app_state.h）
 bool         uiDirty = false;
 WebServer    server(80);
 DNSServer    dns;
@@ -77,11 +78,15 @@ void loop() {
   server.handleClient();         // 非阻塞：连接与天气都在别处推进，动画不再被卡停
   connTick();                    // WiFi 状态机（异步扫描 + 轮询连接）
 
-  // 天气结果落地：任务回传完整结果，这里统一提交 wx 并立即重绘（主循环是唯一写者）
+  // 天气结果落地：任务回传完整结果，这里统一提交 wx 并立即重绘（主循环是唯一写者）。
+  // 过期结果（请求在途时城市被改）丢弃，并立即为当前配置补发刷新
   WeatherUpdate u;
   if (pollWeatherUpdate(u)) {
-    commitWeatherUpdate(u);
-    if (!net.portal) { drawWeatherPanel(); drawStatus(); }
+    if (commitWeatherUpdate(u)) {
+      if (!net.portal) { drawWeatherPanel(); drawStatus(); }
+    } else {
+      requestWeatherFetch(cfg.city, cfg.disp);
+    }
   }
 
   // 领取定位结果（网络任务不写 cfg，由这里落盘）
@@ -90,6 +95,7 @@ void loop() {
     if (r.ok) {
       snprintf(cfg.city, sizeof(cfg.city), "%s", r.city);
       snprintf(cfg.disp, sizeof(cfg.disp), "%s", r.city);
+      cfgVer++;                                              // 城市变更：旧结果判过期
       if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "定位成功但保存失败");
       requestWeatherFetch(cfg.city, cfg.disp);
     } else {
@@ -97,10 +103,11 @@ void loop() {
     }
   }
 
-  // 1Hz 节拍：时钟/昼夜/整点对时（NTP 异步：net.timeValid 在这里首次置位）
+  // 1Hz 节拍：时钟/昼夜/整点对时/夜间调光（NTP 异步：net.timeValid 在这里首次置位）
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
+    applyBrightness();           // 夜间自动调光逐秒生效（生效值=手动值，22:00-6:00 上限 40）
     updateScene(false);          // 天气文字/昼夜切换 → 场景联动
     struct tm t;
     if (getLocalTime(&t, 0)) {
@@ -111,7 +118,8 @@ void loop() {
         if (!net.portal) {
           drawClock();
           if (t.tm_sec == 0) { drawDate(); drawStatus(); }
-          if (t.tm_min == 0 && t.tm_sec == 0) configTzTime("CST-8", "ntp.aliyun.com");
+          if (t.tm_min == 0 && t.tm_sec == 0)
+            configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
         }
       }
     }
@@ -119,13 +127,12 @@ void loop() {
   }
 
   // 天气拉取：首次等 NTP（证书有效期校验依赖系统时钟）；
-  // 之后按最近一次尝试结果定节奏——成功 10 分钟 / 失败 30 秒；刷新中不重复排
-  if (net.phase == WifiPhase::ONLINE && !net.portal && net.timeValid) {
-    if (wx.phase == WeatherPhase::EMPTY ||
-        (wx.phase != WeatherPhase::FETCHING &&
-         millis() - wx.lastFetchTryMs > (wx.phase == WeatherPhase::OK ? 600000UL : 30000UL))) {
-      requestWeatherFetch(cfg.city, cfg.disp);
-    }
+  // 之后按最近一次尝试结果定节奏——成功 10 分钟 / 失败 30 秒。
+  // 不设 FETCHING 守卫：在途时间 ≪ 调度间隔，重复受理由 cfgVer 过期丢弃兜底（R3）
+  if (net.phase == WifiPhase::ONLINE && !net.portal && net.timeValid &&
+      (wx.phase == WeatherPhase::EMPTY ||
+       millis() - wx.lastFetchTryMs > (wx.phase == WeatherPhase::OK ? 600000UL : 30000UL))) {
+    requestWeatherFetch(cfg.city, cfg.disp);
   }
 
   // 配网模式下每 2 分钟自动重试已存热点（keepAP：重试期间热点保持可用，手机不掉线）

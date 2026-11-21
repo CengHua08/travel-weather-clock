@@ -43,6 +43,17 @@ small{color:#5e7397}
 <div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
 <span id="brv"></span><button onclick="setBright()">应用</button></div></div>
 
+<h2>场景预览</h2>
+<div class="card">
+<button class="gray" onclick="setScene(0)">晴</button>
+<button class="gray" onclick="setScene(1)">多云</button>
+<button class="gray" onclick="setScene(2)">阴</button>
+<button class="gray" onclick="setScene(3)">雨</button>
+<button class="gray" onclick="setScene(4)">雪</button>
+<button class="gray" onclick="setScene(5)">夜</button>
+<button class="orange" onclick="setScene('auto')">恢复自动</button>
+<small>手动预览某场景用于演示；恢复自动后随真实天气与昼夜联动</small></div>
+
 <h2>WiFi 配置（换环境用）</h2>
 <div class="card">
 <button class="gray" onclick="scan()">扫描周边WiFi</button>
@@ -69,6 +80,7 @@ async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-
 async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
 async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
+async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败')}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
 if(!r.ok)return alert(r.msg||'请求失败');
@@ -172,8 +184,10 @@ void setupServerRoutes() {
     snprintf(cfg.city, sizeof(cfg.city), "%s", c.c_str());
     snprintf(cfg.disp, sizeof(cfg.disp), "%s", d2.length() ? d2.c_str() : c.c_str());
     bool saved = saveConfig(cfg);
-    requestWeatherFetch(cfg.city, cfg.disp);
-    if (saved) sendResult(200, true, nullptr, nullptr, nullptr);
+    cfgVer++;   // 城市变更：在途的旧城市结果将判过期丢弃（R3）
+    bool accepted = requestWeatherFetch(cfg.city, cfg.disp);
+    if (saved && accepted) sendResult(200, true, nullptr, nullptr, nullptr);
+    else if (saved) sendResult(200, true, "城市已生效，刷新稍后自动执行（任务忙）", nullptr, nullptr);
     else sendResult(200, true, "城市已生效但NVS保存失败，重启后会丢失", nullptr, nullptr);
   });
 
@@ -219,6 +233,20 @@ void setupServerRoutes() {
     }
     lastLocateMs = millis();                        // 实际受理后才计时
     sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
+  });
+
+  // 场景预览（演示用）：v=0晴 1多云 2阴 3雨 4雪 5夜；v=auto 恢复自动联动
+  server.on("/api/scene", HTTP_POST, [] {
+    String v = server.arg("v"); v.trim();
+    if (v == "auto" || !v.length()) {
+      sceneOverride = -1;
+    } else {
+      int n = v.toInt();
+      if (n < 0 || n > 5) { sendResult(400, false, "取值 0-5 或 auto", nullptr, nullptr); return; }
+      sceneOverride = n;
+    }
+    updateScene(true);
+    sendResult(200, true, nullptr, nullptr, nullptr);
   });
 
   server.on("/api/portal", HTTP_POST, [] {

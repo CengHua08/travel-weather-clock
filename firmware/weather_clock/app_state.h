@@ -24,6 +24,10 @@ struct AppConfig {
 };
 extern AppConfig cfg;
 
+// 配置版本：城市/显示名每变更一次 +1（主循环唯一写者）。
+// 天气任务入队时快照、结果带回；提交前比对——在途期间的旧城市结果判过期丢弃
+extern uint32_t cfgVer;
+
 // 天气：显式拆开「最近有效数据」与「最近一次尝试」——
 // 刷新中/失败保留上次成功值（显示与场景继续用旧数据），调度按最近尝试结果决定节奏
 enum class WeatherPhase : uint8_t { EMPTY, FETCHING, OK, FAILED };
