@@ -1,6 +1,10 @@
 #pragma once
 // ============ 显示内容层：时钟/日期/天气面板/状态行/OLED ============
-// 只读取 cfg / wx / net，不写任何网络状态
+// 只读取 cfg / wx / net / sen，不写任何网络状态
+//
+// 双模式绘制：每个函数都有 *To(g, y0) 版本——把内容画到任意绘制目标（大屏 tft 或
+// 320x40 条带精灵 band），y0 是该目标顶端对应的屏幕绝对 y。场景每秒整屏重绘时，
+// 文字在 pushSprite 之前就合入条带，屏幕上不再出现"文字被擦掉再补回"的闪动。
 #include <WiFi.h>
 #include "app_state.h"
 #include "cn_draw.h"
@@ -16,70 +20,70 @@
 
 // ============ 传感器两行（天气面板下半）============
 // 室内温湿度与城市天气并排对比，另加环境光照；读取失败显示 "--"，不占主功能
-void drawSensorPanel() {
+void drawSensorPanelTo(lgfx::LovyanGFX& g, int y0) {
   if (net.portal) return;
-  paintSkyRect(196, 118, 124, 44);
-  tft.fillRect(192, 118, 2, 44, C_DIM);
+  paintSkyRectTo(g, 196, 118, 124, 44, y0);
+  g.fillRect(192, 118 - y0, 2, 44, C_DIM);
   char b[24];
   if (sen.shtOk) snprintf(b, sizeof(b), "室 %.1f℃ %.0f%%", sen.tempC, sen.rh);
   else           snprintf(b, sizeof(b), "室 --");
-  drawCNTextT(tft, 204, 120, b, gFg);
+  drawCNTextT(g, 204, 120 - y0, b, gFg);
   if (sen.bhOk) snprintf(b, sizeof(b), "光照 %.0flx", sen.lux);
   else          snprintf(b, sizeof(b), "光照 --");
-  drawCNTextT(tft, 204, 142, b, gAcc);
+  drawCNTextT(g, 204, 142 - y0, b, gAcc);
 }
 
 // ============ 天气面板（右上）============
-void drawWeatherPanel() {
+void drawWeatherPanelTo(lgfx::LovyanGFX& g, int y0) {
   if (net.portal) {
-    tft.fillRect(196, 0, 124, 192, C_BG);
-    drawCNText(tft, 204, 10, "配网模式", C_WARN, C_BG);
+    g.fillRect(196, 0 - y0, 124, 192, C_BG);
+    drawCNText(g, 204, 10 - y0, "配网模式", C_WARN, C_BG);
     return;
   }
-  paintSkyRect(196, 0, 124, 200);
-  tft.fillRect(192, 0, 2, 192, C_DIM);
-  drawCNTextT(tft, 204, 10, wx.hasData ? wx.city : cfg.disp, gFg);
-  drawCNTextT(tft, 204, 34, wx.hasData ? wx.text : "--", gFg);
+  paintSkyRectTo(g, 196, 0, 124, 200, y0);
+  g.fillRect(192, 0 - y0, 2, 192, C_DIM);
+  drawCNTextT(g, 204, 10 - y0, wx.hasData ? wx.city : cfg.disp, gFg);
+  drawCNTextT(g, 204, 34 - y0, wx.hasData ? wx.text : "--", gFg);
   if (wx.hasData) {
-    tft.setFont(&lgfx::fonts::Font6);
-    tft.setTextColor(C_WARN);
-    tft.setCursor(204, 62);
-    tft.printf("%d", wx.temp);
-    int w = tft.textWidth(String(wx.temp).c_str());
-    drawCNTextT(tft, 204 + w + 6, 70, "℃", C_WARN);
+    g.setFont(&lgfx::fonts::Font6);
+    g.setTextColor(C_WARN);
+    g.setCursor(204, 62 - y0);
+    g.printf("%d", wx.temp);
+    int w = g.textWidth(String(wx.temp).c_str());
+    drawCNTextT(g, 204 + w + 6, 70 - y0, "℃", C_WARN);
   }
   // 最近一次尝试状态用小字提示，不遮已有效的数据
-  paintSkyRect(204, 100, 116, 18);
+  paintSkyRectTo(g, 204, 100, 116, 18, y0);
   if (wx.phase == WeatherPhase::FETCHING)
-    drawCNTextT(tft, 204, 100, wx.hasData ? "刷新中" : "获取中", C_WARN);
+    drawCNTextT(g, 204, 100 - y0, wx.hasData ? "刷新中" : "获取中", C_WARN);
   else if (wx.phase == WeatherPhase::FAILED && wx.err[0])
-    drawCNTextT(tft, 204, 100, wx.err, C_WARN);
-  drawSensorPanel();
+    drawCNTextT(g, 204, 100 - y0, wx.err, C_WARN);
+  drawSensorPanelTo(g, y0);
 }
 
 // ============ 大时钟（左上）============
-void drawClock() {
-  paintSkyRect(8, 8, 148, 50);           // 时钟区补天空底（避开 y35+ 的太阳/月亮）
-  paintSkyRect(160, 8, 32, 26);          // 秒区补天空底
-  tft.setFont(&lgfx::fonts::Font7);      // 48px 数码管风格
-  tft.setTextColor(gFg);
-  tft.setCursor(8, 8);
+void drawClockTo(lgfx::LovyanGFX& g, int y0) {
+  paintSkyRectTo(g, 8, 8, 148, 50, y0);       // 时钟区补天空底（避开 y35+ 的太阳/月亮）
+  paintSkyRectTo(g, 160, 8, 32, 26, y0);      // 秒区补天空底
+  g.setFont(&lgfx::fonts::Font7);             // 48px 数码管风格
+  g.setTextColor(gFg);
+  g.setCursor(8, 8 - y0);
   struct tm t;
   if (net.timeValid && getLocalTime(&t, 0)) {
     char buf[8];
     strftime(buf, sizeof(buf), "%H:%M", &t);
-    tft.print(buf);
-    tft.setFont(&lgfx::fonts::Font4);
-    tft.setTextColor(gAcc);
-    tft.setCursor(160, 8);
-    tft.printf("%02d", t.tm_sec);
+    g.print(buf);
+    g.setFont(&lgfx::fonts::Font4);
+    g.setTextColor(gAcc);
+    g.setCursor(160, 8 - y0);
+    g.printf("%02d", t.tm_sec);
     return;
   }
-  tft.print("--:--");
+  g.print("--:--");
 }
 
-void drawDate() {
-  paintSkyRect(0, 64, 192, 28);          // 日期区补天空底
+void drawDateTo(lgfx::LovyanGFX& g, int y0) {
+  paintSkyRectTo(g, 0, 64, 192, 28, y0);      // 日期区补天空底
   struct tm t;
   if (!net.timeValid || !getLocalTime(&t, 0)) return;
   char d[16];
@@ -91,18 +95,18 @@ void drawDate() {
   day[3] = 0;
   char wd[12];
   snprintf(wd, sizeof(wd), "星期%s", day);
-  int x = drawCNTextT(tft, 8, 72, d, gFg);
-  drawCNTextT(tft, x + 8, 72, wd, gFg);
+  int x = drawCNTextT(g, 8, 72 - y0, d, gFg);
+  drawCNTextT(g, x + 8, 72 - y0, wd, gFg);
 }
 
 // ============ 底部状态行 ============
-void drawStatus() {
+void drawStatusTo(lgfx::LovyanGFX& g, int y0) {
   if (net.portal) {
-    tft.fillRect(0, 214, 320, 26, C_BG);
-    drawCNText(tft, 8, 218, "手机连接热点后访问 192.168.4.1", C_WARN, C_BG);
+    g.fillRect(0, 214 - y0, 320, 26, C_BG);
+    drawCNText(g, 8, 218 - y0, "手机连接热点后访问 192.168.4.1", C_WARN, C_BG);
     return;
   }
-  tft.fillRect(0, 214, 320, 26, gGround);
+  g.fillRect(0, 214 - y0, 320, 26, gGround);
   char buf[40];
   if (wx.hasData && wx.lastFetchT) {
     struct tm ft;
@@ -115,11 +119,28 @@ void drawStatus() {
                     : (wx.err[0] ? wx.err : "等待");
     snprintf(buf, sizeof(buf), "更新 --:-- (%s)", why);
   }
-  drawCNTextT(tft, 8, 218, buf, gFg);
+  drawCNTextT(g, 8, 218 - y0, buf, gFg);
   char s[24];
   snprintf(s, sizeof(s), "RSSI %d", WiFi.RSSI());
-  drawCNTextT(tft, 150, 218, s, gFg);
+  drawCNTextT(g, 150, 218 - y0, s, gFg);
 }
+
+// ============ 条带文字合批：只画与本带 [y0,y0+40) 相交的元素 ============
+void drawBandText(lgfx::LovyanGFX& g, int y0) {
+  if (net.portal) return;
+  int y1 = y0 + 40;
+  if (y0 < 58)                     drawClockTo(g, y0);   // 时钟+秒 y8..58
+  if (y0 < 92 && y1 > 64)          drawDateTo(g, y0);    // 日期 y64..92
+  if (y0 < 192)                    drawWeatherPanelTo(g, y0);  // 面板 y0..192（含传感器）
+  if (y1 > 214)                    drawStatusTo(g, y0);   // 状态行 y214..240
+}
+
+// ============ 全屏直绘包装（供局部刷新/单次重绘调用）============
+void drawSensorPanel()          { drawSensorPanelTo(tft, 0); }
+void drawWeatherPanel()         { drawWeatherPanelTo(tft, 0); }
+void drawClock()                { drawClockTo(tft, 0); }
+void drawDate()                 { drawDateTo(tft, 0); }
+void drawStatus()               { drawStatusTo(tft, 0); }
 
 // ============ 配网模式大屏引导页 ============
 void drawPortalMain() {

@@ -7,6 +7,8 @@
 
 // 场景引擎重绘文字区（display_ui 实现，避免循环包含只声明）
 void redrawText();
+// 条带文字合批：把与本带相交的文字画进条带精灵（y0 = 本带顶端屏幕 y）
+void drawBandText(lgfx::LovyanGFX& g, int y0);
 
 #define RGB565(r,g,b) ((((uint32_t)(r)&0xF8)<<8)|(((g)&0xFC)<<3)|((b)>>3))
 
@@ -52,9 +54,20 @@ inline uint16_t skyColor(int y) {
   return lerp565(skyTop, skyBot, (y * 255) / 199);
 }
 
-inline void paintSkyRect(int x, int y, int w, int h) {   // 文字区补天空底色
-  for (int yy = y; yy < y + h && yy < 200; yy++)
-    tft.fillRect(x, yy, w, 1, skyColor(yy));
+// 文字区补天空底色：只画 [ytop, ybot) 与矩形相交的可见行，y 坐标按 ytop 归一
+inline void paintSkyRectClip(lgfx::LovyanGFX& g, int x, int y, int w, int h, int ytop, int ybot) {
+  int a = y > ytop ? y : ytop;
+  int e = y + h;
+  int b = e < ybot ? e : ybot;
+  if (b > 200) b = 200;
+  for (int yy = a; yy < b; yy++)
+    g.fillRect(x, yy - ytop, w, 1, skyColor(yy));
+}
+inline void paintSkyRect(int x, int y, int w, int h) {   // 全屏直绘版本
+  paintSkyRectClip(tft, x, y, w, h, 0, 240);
+}
+inline void paintSkyRectTo(lgfx::LovyanGFX& g, int x, int y, int w, int h, int y0) {  // 条带版本
+  paintSkyRectClip(g, x, y, w, h, y0, y0 + 40);
 }
 
 void applyPalette() {
@@ -180,9 +193,9 @@ void renderScene() {
       band.fillRect(0, i, 320, 1, skyColor(y));
     }
     drawSceneShapes(band, y0);
+    drawBandText(band, y0);      // 文字在本带推送前合入条带：不再有"擦掉再补"的闪动
     band.pushSprite(0, y0);
   }
-  redrawText();   // 场景重绘会盖掉文字，紧跟着补画
 }
 
 // 场景预览覆盖（演示用）：>=0 强制选择对应场景，-1 恢复天气/昼夜自动联动

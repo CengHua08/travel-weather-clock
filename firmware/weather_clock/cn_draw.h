@@ -16,7 +16,7 @@ inline const CnGlyph* findGlyph(const char* utf8) {
 }
 
 // 不透明背景版（整字块覆盖，用于状态屏/纯色底）
-inline int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
+inline int16_t drawCNText(lgfx::LovyanGFX& g, int16_t x, int16_t y,
                           const char* s, uint16_t fg, uint16_t bg) {
   static uint16_t buf[256];
   g.setFont(&lgfx::fonts::Font2);
@@ -53,7 +53,7 @@ inline int16_t drawCNText(lgfx::LGFX_Device& g, int16_t x, int16_t y,
 
 // 透明背景版：只画字形，bg 位置用透明色跳过（叠加在场景上用）
 #define CN_T_MAGIC 0x0000
-inline int16_t drawCNTextT(lgfx::LGFX_Device& g, int16_t x, int16_t y,
+inline int16_t drawCNTextT(lgfx::LovyanGFX& g, int16_t x, int16_t y,
                            const char* s, uint16_t fg) {
   static uint16_t buf[256];
   g.setFont(&lgfx::fonts::Font2);
