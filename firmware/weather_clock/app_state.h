@@ -57,6 +57,17 @@ struct NetState {
 };
 extern NetState net;
 
+// 传感器：SHT30 室内温湿度 + BH1750 光照。主循环唯一写者（sensorTick），显示层只读。
+// ok=false 时显示层显示 "--"，不影响天气/时钟等主功能。
+struct SensorState {
+  bool     shtOk = false, bhOk = false;   // 最近一次读取是否成功且 CRC 正确
+  float    tempC = 0, rh = 0;             // 室内温度 / 相对湿度
+  float    lux = -1;                      // 环境光照
+  uint32_t lastOkMs = 0;                  // 最近一次有效读数时间
+  uint8_t  shtErr = 0, bhErr = 0;         // 连续失败计数（达阈值触发重初始化）
+};
+extern SensorState sen;
+
 extern bool      uiDirty;
 extern WebServer server;
 extern DNSServer dns;

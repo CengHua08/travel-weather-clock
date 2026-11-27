@@ -29,6 +29,8 @@ small{color:#5e7397}
 <div><div class="k">内存</div><div class="v" id="heap">-</div></div>
 <div><div class="k">运行</div><div class="v" id="up">-</div></div>
 <div><div class="k">IP</div><div class="v" id="ip">-</div></div>
+<div><div class="k">室内</div><div class="v" id="in">-</div></div>
+<div><div class="k">光照</div><div class="v" id="lux">-</div></div>
 </div><small id="mode"></small></div>
 
 <h2>城市设置</h2>
@@ -73,6 +75,8 @@ async function st(){try{const r=await fetch('/api/status');const d=await r.json(
 $('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
 $('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
 $('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
+$('in').textContent=d.inTemp>-99?(d.inTemp+'℃ / '+d.inRh+'%'):'--';
+$('lux').textContent=d.lux>=0?d.lux+' lx':'--';
 $('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';
 let m=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');
 if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;}catch(e){}}
@@ -158,6 +162,11 @@ void setupServerRoutes() {
     doc["weather"] = wx.hasData ? wx.text : "--";
     doc["temp"]   = wx.hasData ? wx.temp : -99;
     doc["bright"] = cfg.bright;
+    // 传感器：失败用哨兵值（-99 / -1），前端据此显示 "--"
+    doc["inTemp"] = sen.shtOk ? roundf(sen.tempC * 10) / 10.0f : -99;
+    doc["inRh"]   = sen.shtOk ? (int)roundf(sen.rh) : -1;
+    doc["lux"]    = sen.bhOk ? (int)roundf(sen.lux) : -1;
+    doc["sensorOk"] = (sen.shtOk && sen.bhOk);
     doc["rssi"]   = WiFi.RSSI();
     doc["ip"]     = net.portal ? WiFi.softAPIP().toString()
                                : (net.phase == WifiPhase::ONLINE ? WiFi.localIP().toString() : "-");

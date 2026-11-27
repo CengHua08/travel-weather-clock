@@ -14,6 +14,21 @@
 #define C_ACCENT 0x05DF
 #define C_WARN   0xFD20
 
+// ============ 传感器两行（天气面板下半）============
+// 室内温湿度与城市天气并排对比，另加环境光照；读取失败显示 "--"，不占主功能
+void drawSensorPanel() {
+  if (net.portal) return;
+  paintSkyRect(196, 118, 124, 44);
+  tft.fillRect(192, 118, 2, 44, C_DIM);
+  char b[24];
+  if (sen.shtOk) snprintf(b, sizeof(b), "室 %.1f℃ %.0f%%", sen.tempC, sen.rh);
+  else           snprintf(b, sizeof(b), "室 --");
+  drawCNTextT(tft, 204, 120, b, gFg);
+  if (sen.bhOk) snprintf(b, sizeof(b), "光照 %.0flx", sen.lux);
+  else          snprintf(b, sizeof(b), "光照 --");
+  drawCNTextT(tft, 204, 142, b, gAcc);
+}
+
 // ============ 天气面板（右上）============
 void drawWeatherPanel() {
   if (net.portal) {
@@ -39,6 +54,7 @@ void drawWeatherPanel() {
     drawCNTextT(tft, 204, 100, wx.hasData ? "刷新中" : "获取中", C_WARN);
   else if (wx.phase == WeatherPhase::FAILED && wx.err[0])
     drawCNTextT(tft, 204, 100, wx.err, C_WARN);
+  drawSensorPanel();
 }
 
 // ============ 大时钟（左上）============

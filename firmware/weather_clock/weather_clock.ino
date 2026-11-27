@@ -20,6 +20,7 @@
 #include "app_state.h"
 #include "config_store.h"
 #include "cn_draw.h"
+#include "sensor.h"
 #include "display_panel.h"
 #include "scene_engine.h"
 #include "display_ui.h"
@@ -30,6 +31,7 @@
 AppConfig    cfg;
 WeatherState wx;
 NetState     net;
+SensorState  sen;
 uint32_t     cfgVer = 0;   // 城市/显示名每变更一次 +1（天气任务版本绑定，见 app_state.h）
 bool         uiDirty = false;
 WebServer    server(80);
@@ -40,6 +42,7 @@ LGFX_OLED    oled;
 // ============ 初始化 ============
 void setup() {
   Serial.begin(115200);
+  sensorInit();                  // Wire 必须先占住 I2C 端口，oled.init() 才会走 LovyanGFX 共享路径
   initDisplay();
   drawCNText(tft, 100, 100, "启动中", C_FG, C_BG);
 
@@ -77,6 +80,7 @@ void loop() {
   if (net.portal) dns.processNextRequest();
   server.handleClient();         // 非阻塞：连接与天气都在别处推进，动画不再被卡停
   connTick();                    // WiFi 状态机（异步扫描 + 轮询连接）
+  sensorTick();                  // 传感器：内部控节奏，命令与取数分两段，零阻塞
 
   // 天气结果落地：任务回传完整结果，这里统一提交 wx 并立即重绘（主循环是唯一写者）。
   // 过期结果（请求在途时城市被改）丢弃，并立即为当前配置补发刷新
@@ -107,7 +111,18 @@ void loop() {
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
     lastTick = millis();
-    applyBrightness();           // 夜间自动调光逐秒生效（生效值=手动值，22:00-6:00 上限 40）
+    applyBrightness();           // 光照优先自动调光；BH1750 失败退回 22:00-6:00 时间近似
+    if (!net.portal) {
+      // 传感器两行：状态翻转立即重绘，否则 5s 刷一次（数值变化慢，避免整屏闪）
+      static bool lastSht = false, lastBh = false;
+      static uint32_t lastSenDraw = 0;
+      if (sen.shtOk != lastSht || sen.bhOk != lastBh || millis() - lastSenDraw >= 5000) {
+        lastSht = sen.shtOk;
+        lastBh = sen.bhOk;
+        lastSenDraw = millis();
+        drawSensorPanel();
+      }
+    }
     updateScene(false);          // 天气文字/昼夜切换 → 场景联动
     struct tm t;
     if (getLocalTime(&t, 0)) {
