@@ -10,11 +10,13 @@ FONT = "C:/Windows/Fonts/simsun.ttc"
 OUT = os.path.join(os.path.dirname(__file__), "..", "firmware", "weather_clock", "font_cn16.h")
 
 # P0 固定词表（星期/天气现象/温湿度/提示语/特殊符号，部分不在 GB2312 一级区）
+# 注意：一级字区 B0-D7 不含二级字，"浏"（浏览）在二级区 0xE4AF，必须显式列出
 DEFAULT_CHARS = (
     "星期一二三四五六日周"
     "晴多云阴雨雪雾霾冻冰雹雷阵沙尘暴浮扬强特大热带"
     "温湿室内更时本地"
     "新启动中未配置连接失败解析等待"
+    "浏"
     "℃"
 )
 
