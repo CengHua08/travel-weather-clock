@@ -88,7 +88,9 @@ void loop() {
   if (pollWeatherUpdate(u)) {
     if (commitWeatherUpdate(u)) {
       if (!net.portal) { drawWeatherPanel(); drawStatus(); }
-    } else {
+    } else if (wx.phase != WeatherPhase::FETCHING) {
+      // 过期结果丢弃后补发刷新；但若当前版本已有请求在途（/api/city 已经发过），
+      // 再发一次就是同一城市连查两遍，白白多烧一次配额
       requestWeatherFetch(cfg.city, cfg.disp);
     }
   }
@@ -152,10 +154,12 @@ void loop() {
 
   // 配网模式下每 2 分钟自动重试已存热点（keepAP：重试期间热点保持可用，手机不掉线）
   static uint32_t lastPortalRetry = 0;
-  if (net.portal && !connBusy() && millis() - lastPortalRetry >= 120000) {
+  if (net.portal && !connBusy() && !portalExitPending() && millis() - lastPortalRetry >= 120000) {
     lastPortalRetry = millis();
     Serial.println("配网模式: 重试已存热点...");
-    connStart(cfg.ssid, cfg.pass, 8000, true, false);   // 成功后 connFinish 自动退配网
+    // 盲连（doScan=false）：网页 /api/scan 可能正在扫描，两边抢同一份 scanComplete
+    // 结果会让状态机误判"没扫到"而退化；成功后 connFinish 自动退配网
+    connStart(cfg.ssid, cfg.pass, 8000, true, false, false);
   }
 
   // 云漂移：每 2s 整场重绘（renderScene 内含文字补画）

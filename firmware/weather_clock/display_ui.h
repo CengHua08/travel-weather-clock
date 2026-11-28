@@ -35,15 +35,10 @@ void drawSensorPanelTo(lgfx::LovyanGFX& g, int y0) {
 
 // ============ 天气面板（右上）============
 void drawWeatherPanelTo(lgfx::LovyanGFX& g, int y0) {
-  if (net.portal) {
-    g.fillRect(196, 0 - y0, 124, 192, C_BG);
-    drawCNText(g, 204, 10 - y0, "配网模式", C_WARN, C_BG);
-    return;
-  }
   paintSkyRectTo(g, 196, 0, 124, 200, y0);
   g.fillRect(192, 0 - y0, 2, 192, C_DIM);
-  drawCNTextT(g, 204, 10 - y0, wx.hasData ? wx.city : cfg.disp, gFg);
-  drawCNTextT(g, 204, 34 - y0, wx.hasData ? wx.text : "--", gFg);
+  drawCNTextT(g, 204, 10 - y0, wx.hasData ? wx.city : cfg.disp, gFg, 7);   // 116px 只放得下 7 字
+  drawCNTextT(g, 204, 34 - y0, wx.hasData ? wx.text : "--", gFg, 7);   // 天气词同样限 7 字
   if (wx.hasData) {
     g.setFont(&lgfx::fonts::Font6);
     g.setTextColor(C_WARN);
@@ -101,11 +96,6 @@ void drawDateTo(lgfx::LovyanGFX& g, int y0) {
 
 // ============ 底部状态行 ============
 void drawStatusTo(lgfx::LovyanGFX& g, int y0) {
-  if (net.portal) {
-    g.fillRect(0, 214 - y0, 320, 26, C_BG);
-    drawCNText(g, 8, 218 - y0, "手机连接热点后访问 192.168.4.1", C_WARN, C_BG);
-    return;
-  }
   g.fillRect(0, 214 - y0, 320, 26, gGround);
   char buf[40];
   if (wx.hasData && wx.lastFetchT) {
@@ -156,45 +146,50 @@ void drawPortalMain() {
 }
 
 // ============ 板载 OLED 状态屏 ============
+// 逐行更新：内容不变就跳过，变化时先整行涂黑再写。
+// 原先靠"不透明背景覆盖"避免全屏 clear 的闪动，但覆盖范围只到新文字的宽度，
+// 旧内容更长时右侧会留残字（配网热点名 → IP 就是典型）。整行涂黑开销同量级且干净。
+void oledLine(int row, const char* s) {
+  static char last[4][40];
+  if (row < 0 || row > 3) return;
+  if (strncmp(last[row], s, sizeof(last[row]) - 1) == 0) return;
+  snprintf(last[row], sizeof(last[row]), "%s", s);
+  oled.fillRect(0, row * 16, 128, 16, TFT_BLACK);
+  drawCNText(oled, 0, row * 16, s, TFT_WHITE, TFT_BLACK);
+}
+
 void drawOled() {
-  // 不清屏：按行用不透明背景覆盖，避免全屏 clear 造成 1Hz 闪动
   char b[48];
   if (net.portal) {
     snprintf(b, sizeof(b), "AP %s", WiFi.softAPSSID().c_str());
-    drawCNText(oled, 0, 0, b, TFT_WHITE, TFT_BLACK);
-    drawCNText(oled, 0, 16, "pass 12345678", TFT_WHITE, TFT_BLACK);
-    drawCNText(oled, 0, 32, "http://192.168.4.1", TFT_WHITE, TFT_BLACK);
-    drawCNText(oled, 0, 48, "配网模式 等待手机", TFT_WHITE, TFT_BLACK);
+    oledLine(0, b);
+    oledLine(1, "pass 12345678");
+    oledLine(2, "http://192.168.4.1");
+    oledLine(3, "配网中 等待手机");   // "配网模式 等待手机"≈132px，会把"机"右半裁掉
     return;
   }
-  snprintf(b, sizeof(b), "IP %-16s",
+  snprintf(b, sizeof(b), "IP %s",
            net.phase == WifiPhase::ONLINE ? WiFi.localIP().toString().c_str() : "----");
-  drawCNText(oled, 0, 0, b, TFT_WHITE, TFT_BLACK);
-  snprintf(b, sizeof(b), "RSSI %-4d dBm", WiFi.RSSI());
-  drawCNText(oled, 0, 16, b, TFT_WHITE, TFT_BLACK);
+  oledLine(0, b);
+  snprintf(b, sizeof(b), "RSSI %d dBm", WiFi.RSSI());
+  oledLine(1, b);
   uint32_t up = millis() / 1000;
   snprintf(b, sizeof(b), "up %02lu:%02lu %3luK",
            (unsigned long)(up / 3600) % 100, (unsigned long)((up / 60) % 60),
            (unsigned long)(ESP.getFreeHeap() / 1024));
-  drawCNText(oled, 0, 32, b, TFT_WHITE, TFT_BLACK);
-  snprintf(b, sizeof(b), "天气 %-12s %3dC",
-           wx.hasData ? wx.text : "--",
-           wx.hasData ? wx.temp : -99);
-  drawCNText(oled, 0, 48, b, TFT_WHITE, TFT_BLACK);
-}
-
-void redrawAll() {
-  drawClock();
-  drawDate();
-  drawWeatherPanel();
-  drawStatus();
-  drawOled();
-}
-
-// 文字（时钟/日期/面板/状态）——在场景之上
-void redrawText() {
-  drawClock();
-  drawDate();
-  drawWeatherPanel();
-  drawStatus();
+  oledLine(2, b);
+  // 天气行：没有数据时不显示 -99C 哨兵；有数据时按实测像素宽度往回裁天气词，
+  // 保证温度始终完整（旧版 %-12s 按字节补空格，长词会把温度顶出 128px）
+  if (wx.hasData) {
+    char tbuf[8], wt[20];
+    snprintf(tbuf, sizeof(tbuf), "%dC", wx.temp);
+    for (int n = 6; n >= 1; n--) {                 // 先给足 6 字，放不下就逐个减
+      utf8Trunc(wt, sizeof(wt), wx.text, n);
+      snprintf(b, sizeof(b), "天气 %s %s", wt, tbuf);
+      if (cnTextWidth(oled, b) <= 128) break;
+    }
+  } else {
+    snprintf(b, sizeof(b), "天气 %s", wx.phase == WeatherPhase::FETCHING ? "获取中" : "--");
+  }
+  oledLine(3, b);
 }

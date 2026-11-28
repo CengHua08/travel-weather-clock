@@ -31,11 +31,16 @@ static uint8_t senCrc8(const uint8_t* d, int n) {
 }
 
 // 返回 endTransmission 码：0=成功 2=地址无应答 3=数据错 4=其他（总线被拉死等）
+// 只有 >=4 才算"总线级"故障；2/3 只是器件不在或接触不良，不该触发总线解锁
+static bool senBusStuck = false;
 static uint8_t shtWriteCode(uint8_t c1, uint8_t c2) {
   Wire.beginTransmission(SEN_SHT);
   Wire.write(c1);
   Wire.write(c2);
-  return Wire.endTransmission();
+  uint8_t e = Wire.endTransmission();
+  if (e >= 4) senBusStuck = true;     // 超时/其他错误：总线可疑
+  else if (e == 0) senBusStuck = false;
+  return e;
 }
 static bool shtWrite(uint8_t c1, uint8_t c2) { return shtWriteCode(c1, c2) == 0; }
 
@@ -127,8 +132,9 @@ inline void sensorInit() {
 
 // 主循环每次调用（约 50ms 粒度），内部自己控节奏，零阻塞
 inline void sensorTick() {
-  static uint32_t shtLastCmdMs = 0, shtCmdMs = 0;
+  static uint32_t shtLastCmdMs = 0, shtCmdMs = 0, bhLastMs = 0;
   static bool     shtPending = false;
+  static uint32_t shtRetryMs = 0, bhRetryMs = 0, lastRecoverMs = 0;
   uint32_t now = millis();
 
   // —— SHT30 单次测量两段式：1Hz 发命令，30ms 后取数 ——
@@ -141,7 +147,12 @@ inline void sensorTick() {
         shtCmdMs = now;
       } else {
         sen.shtOk = false;
-        if (++sen.shtErr >= 3) { sen.shtErr = 0; Serial.printf("[传感器] SHT30 命令失败(%d)，重初始化\n", e); shtStart(); }
+        // 重初始化 10s 退避：器件没接时每秒 reset+probe 会白占 15ms 主循环
+        if (++sen.shtErr >= 3 && now - shtRetryMs >= 10000) {
+          sen.shtErr = 0; shtRetryMs = now;
+          Serial.printf("[传感器] SHT30 命令失败(%d)，重初始化\n", e);
+          shtStart();
+        }
       }
     }
   } else if (now - shtCmdMs >= 30) {
@@ -157,30 +168,49 @@ inline void sensorTick() {
       sen.lastOkMs = now;
     } else {
       sen.shtOk = false;
-      if (++sen.shtErr >= 3) { sen.shtErr = 0; Serial.println("[传感器] SHT30 读数失败，重初始化"); shtStart(); }
+      if (++sen.shtErr >= 3 && now - shtRetryMs >= 10000) {
+        sen.shtErr = 0; shtRetryMs = now;
+        Serial.println("[传感器] SHT30 读数失败，重初始化");
+        shtStart();
+      }
     }
   }
 
-  // —— BH1750 连续模式，读取零等待 ——
-  bool bOk = false;
-  if (Wire.requestFrom((uint8_t)SEN_BH, (uint8_t)2) == 2) {
-    uint16_t raw = ((uint16_t)Wire.read() << 8) | Wire.read();
-    sen.lux = raw / 1.2f;
-    bOk = true;
-  }
-  if (bOk) {
-    sen.bhOk = true;
-    sen.bhErr = 0;
-    sen.lastOkMs = now;
-  } else {
-    sen.bhOk = false;
-    if (++sen.bhErr >= 3) { sen.bhErr = 0; Serial.println("[传感器] BH1750 连续失败，重新初始化"); bhStart(); }
+  // —— BH1750 连续模式：250ms 采一次（高分辨率本身约 120ms 才更新一次）——
+  // 旧版每 50ms 读一次，且把"没采到"算进全失败，是 150ms 抖屏的一半原因
+  if (now - bhLastMs >= 250) {
+    bhLastMs = now;
+    if (Wire.requestFrom((uint8_t)SEN_BH, (uint8_t)2) == 2) {
+      uint16_t raw = ((uint16_t)Wire.read() << 8) | Wire.read();
+      sen.lux = raw / 1.2f;
+      sen.bhOk = true;
+      sen.bhErr = 0;
+      sen.lastOkMs = now;
+      senBusStuck = false;
+    } else {
+      sen.bhOk = false;
+      if (++sen.bhErr >= 3 && now - bhRetryMs >= 10000) {
+        sen.bhErr = 0; bhRetryMs = now;
+        Serial.println("[传感器] BH1750 连续失败，重新初始化");
+        bhStart();
+      }
+    }
   }
 
-  // 两个都失败 = 总线可疑，做一次解锁（OLED 会一并恢复正常）
+  // 两个都失败 → 只有"总线级错误"才解锁：传感器没接/接触不良是地址无应答(NACK)，
+  // 每 150ms 就 Wire.end()+重开一次会把板载 OLED 一起拖进闪屏，纯属自伤
   static uint8_t both = 0;
-  if (!shtPending && !sen.shtOk && !bOk) {
-    if (++both >= 3) { both = 0; Serial.println("[传感器] 全部失败，执行 I2C 总线解锁"); sensorBusRecover(); uiDirty = true; }
+  if (!shtPending && !sen.shtOk && !sen.bhOk) {
+    if (++both >= 3) {
+      both = 0;
+      if (senBusStuck && (lastRecoverMs == 0 || now - lastRecoverMs >= 30000)) {
+        lastRecoverMs = now;   // 首次立即解锁，之后 30s 冷却（避免反复重绘）
+        senBusStuck = false;
+        Serial.println("[传感器] 总线级错误，执行 I2C 解锁");
+        sensorBusRecover();
+        uiDirty = true;
+      }
+    }
   } else {
     both = 0;
   }

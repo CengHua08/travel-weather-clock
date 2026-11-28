@@ -138,9 +138,12 @@ static void doFetchWeather(const NetJobMsg& job) {
   if (http.begin(sec, url)) {
     http.setTimeout(10000);
     int code = http.GET();
+    // 响应体只能取一次：getString() 从底层 TCP 流读取并消耗，再次调用只会拿到空串。
+    // 缓存到 body 供日志与解析共用（定位曾因连取两次而 100% 解析失败）
+    String body = (code > 0) ? http.getString() : String();
     if (code == 200) {
       JsonDocument doc;
-      if (!deserializeJson(doc, http.getString().c_str())) {
+      if (!deserializeJson(doc, body.c_str())) {
         JsonVariant vt = doc["results"][0]["now"]["text"];
         if (!vt.isNull()) {
           snprintf(u.text, sizeof(u.text), "%s", vt.as<const char*>());
@@ -149,11 +152,11 @@ static void doFetchWeather(const NetJobMsg& job) {
           u.ok = true;
           Serial.printf("天气: %s %dC code=%d (%s)\n", u.text, u.temp, u.code, u.city);
         } else snprintf(u.err, sizeof(u.err), "数据为空");
-      } else snprintf(u.err, sizeof(u.err), "JSON解析失败");
+      } else snprintf(u.err, sizeof(u.err), "JSON错误");   // 注意 u.err 只有 16 字节，别放更长的 UTF-8
     } else {
       Serial.printf("天气 HTTP %d\n", code);
       Serial.printf("[诊断] URL: %s\n", url.c_str());
-      Serial.printf("[诊断] body: %.240s\n", http.getString().c_str());
+      Serial.printf("[诊断] body: %.240s\n", body.c_str());
       if (code < 0) snprintf(u.err, sizeof(u.err), "%s", httpErrStr(code));
       else snprintf(u.err, sizeof(u.err), "HTTP%d", code);
     }
@@ -173,10 +176,12 @@ static void doLocate() {
   if (http.begin(sec, url)) {
     http.setTimeout(8000);
     int code = http.GET();
-    Serial.printf("[诊断] amap HTTP %d body: %.240s\n", code, http.getString().c_str());
+    // 只取一次响应体：getString() 直接消费 TCP 流，第二次必得到空串（定位必败的真因）
+    String body = (code > 0) ? http.getString() : String();
+    Serial.printf("[诊断] amap HTTP %d body: %.240s\n", code, body.c_str());
     if (code == 200) {
       JsonDocument doc;
-      if (!deserializeJson(doc, http.getString().c_str())) {
+      if (!deserializeJson(doc, body.c_str())) {
         const char* info = doc["info"] | "?";
         const char* infocode = doc["infocode"] | "?";
         if (strcmp(doc["status"] | "", "1") == 0) {
@@ -237,6 +242,13 @@ inline void netInit() {
 }
 
 // ============ 配网门户（热点 + DNS + 服务已就绪时开启）============
+// 监听状态：server.begin() 只在网络接口真的重建后调用一次。接口未变时重开监听纯属多余，
+// 且上板曾因 begin 时机不对死锁（见 86c4030「黑白屏真因」），不要每次重连都调
+static bool     serverStarted = false;
+// 连接成功 → 关热点的延迟窗口：先让前端轮询取走 wifiOp=ok 与新 IP，再撤热点
+static uint32_t portalExitAtMs = 0;
+inline bool portalExitPending() { return portalExitAtMs != 0; }
+
 inline void enterAPMode() {
   uint64_t m = ESP.getEfuseMac();
   char apName[40];
@@ -247,6 +259,8 @@ inline void enterAPMode() {
   dns.stop();
   dns.start(53, "*", WiFi.softAPIP());
   server.begin();          // AP 网络接口已就绪，安全
+  serverStarted = true;
+  portalExitAtMs = 0;
   net.portal = true;
   net.phase = WifiPhase::OFFLINE;
   Serial.printf("配网热点: %s pass=12345678 ip=%s\n", apName, WiFi.softAPIP().toString().c_str());
@@ -258,20 +272,28 @@ inline void exitPortal() {
   WiFi.mode(WIFI_STA);
 }
 
+// 延迟退网窗口到期处理（connTick 每轮调用）：先确认 STA 仍在线，再关热点、重建监听
+static void portalExitTick() {
+  if (!portalExitAtMs || (int32_t)(millis() - portalExitAtMs) < 0) return;
+  portalExitAtMs = 0;
+  if (WiFi.status() != WL_CONNECTED) {          // 窗口内又掉线：留在配网让用户重试
+    net.phase = WifiPhase::OFFLINE;
+    net.op = WifiOp::FAIL;
+    snprintf(net.msg, sizeof(net.msg), "连接后掉线，仍在配网模式");
+    return;
+  }
+  exitPortal();                                 // AP_STA → STA：监听必然失效，需重建
+  server.begin();
+  serverStarted = true;
+  uiDirty = true;
+  Serial.println("[网络] 配网完成，热点已关闭");
+}
+
 inline void onWifiReady() {
   configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
   // 不阻塞等 NTP：对时由主循环每秒 getLocalTime 探测置位 net.timeValid；
   // 证书有效期校验依赖系统时间，首次天气拉取由主循环在 timeValid 后触发
   uiDirty = true;
-}
-
-inline void startPortal() {
-  net.portal = true;
-  net.phase = WifiPhase::OFFLINE;
-  uiDirty = true;
-  enterAPMode();
-  drawPortalMain();
-  drawOled();
 }
 
 // ============ WiFi 连接状态机（非阻塞，loop 每轮 connTick 推进）============
@@ -296,7 +318,7 @@ static bool     netWasUp = false;
 inline bool connBusy() { return connStep != ConnStep::IDLE; }
 
 static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
-                      bool keepAP, bool saveOnOk) {
+                      bool keepAP, bool saveOnOk, bool doScan = true) {
   snprintf(connReq.ssid, sizeof(connReq.ssid), "%s", ssid);
   snprintf(connReq.pass, sizeof(connReq.pass), "%s", pass);
   connReq.keepAP = keepAP;
@@ -311,14 +333,24 @@ static void connStart(const char* ssid, const char* pass, uint32_t timeoutMs,
   WiFi.setAutoReconnect(false);
   WiFi.mode(keepAP ? WIFI_AP_STA : WIFI_STA);
   WiFi.setSleep(false);                  // 关 modem 省电，防手机热点掉线
-  WiFi.scanNetworks(true);               // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
-  connStep = ConnStep::SCANNING;
-  net.phase = WifiPhase::SCANNING;
+  if (doScan) {
+    WiFi.scanNetworks(true);             // 异步扫描：定位目标 AP（双频同名取最强 BSSID）
+    connStep = ConnStep::SCANNING;
+    net.phase = WifiPhase::SCANNING;
+    snprintf(net.msg, sizeof(net.msg), "扫描 %s...", connReq.ssid);
+  } else {
+    // 盲连：配网模式定时重试已存网络时用。不碰 WiFi 扫描结果，
+    // 否则会与网页 /api/scan 抢同一份结果（对方 scanDelete 后本机只能盲连）
+    WiFi.begin(connReq.ssid, connReq.pass);
+    connReq.t0 = millis();
+    connStep = ConnStep::CONNECTING;
+    net.phase = WifiPhase::CONNECTING;
+    snprintf(net.msg, sizeof(net.msg), "连接 %s...", connReq.ssid);
+  }
   if (saveOnOk) {                        // 仅网页换网登记操作凭据，前端据此轮询结果
     net.op = WifiOp::SWITCHING;
     snprintf(net.opSsid, sizeof(net.opSsid), "%s", connReq.ssid);
   }
-  snprintf(net.msg, sizeof(net.msg), "扫描 %s...", connReq.ssid);
 }
 
 static void connFinish(bool ok) {
@@ -327,16 +359,21 @@ static void connFinish(bool ok) {
     net.phase = WifiPhase::ONLINE;
     netWasUp = true;
     net.msg[0] = 0;
-    net.msg[0] = 0;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
     if (connReq.saveOnOk) {              // 验证成功才提交 NVS
       snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", connReq.ssid);
       snprintf(cfg.pass, sizeof(cfg.pass), "%s", connReq.pass);
       if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "已联网但配置保存失败");
     }
-    if (net.portal) exitPortal();
-    server.begin();                      // 直接 STA / AP→STA / STA 换网 统一：接口就绪即起服务
-    if (connReq.saveOnOk) net.op = WifiOp::OK;
+    if (connReq.saveOnOk) net.op = WifiOp::OK;   // 先登记结果，窗口期内前端才轮询得到
+    if (net.portal) {
+      // 配网成功：热点再留 4s，等手机端取走 wifiOp=ok 与新 IP 再关。
+      // 关热点会重建接口，server.begin() 放到窗口到期后（portalExitTick）
+      portalExitAtMs = millis() + 4000;
+    } else if (!serverStarted) {         // 开机首次联网：接口就绪即起服务
+      server.begin();
+      serverStarted = true;
+    }
     onWifiReady();
     return;
   }
@@ -354,6 +391,7 @@ static void connFinish(bool ok) {
 }
 
 static void connTick() {
+  portalExitTick();          // 配网成功的延迟退网窗口（到期才关热点）
   // 运行期自愈（非配网、状态机空闲时）：掉线不再让 phase 卡在 ONLINE 撒谎
   if (connStep == ConnStep::IDLE && !net.portal) {
     if (net.phase == WifiPhase::ONLINE) {
@@ -383,8 +421,8 @@ static void connTick() {
     for (int i = 0; i < n; i++)
       if (WiFi.SSID(i) == connReq.ssid && (best < 0 || (int)WiFi.RSSI(i) > (int)WiFi.RSSI(best))) best = i;
     if (best >= 0) {
-      Serial.printf("目标AP: %s ch=%d rssi=%d\n",
-                    WiFi.SSID(best).c_str(), WiFi.channel(best), WiFi.RSSI(best));
+      Serial.printf("目标AP: %s ch=%ld rssi=%ld\n",
+                    WiFi.SSID(best).c_str(), (long)WiFi.channel(best), (long)WiFi.RSSI(best));
       WiFi.begin(connReq.ssid, connReq.pass, WiFi.channel(best), WiFi.BSSID(best));
     } else {
       Serial.printf("扫描未发现 %s（共 %d 个网络），盲连\n", connReq.ssid, n);
@@ -401,6 +439,20 @@ static void connTick() {
     if (WiFi.status() == WL_CONNECTED) { connFinish(true); return; }
     if (millis() - connReq.t0 >= connReq.timeoutMs) connFinish(false);
   }
+}
+
+// 进入配网：必须在"状态机里"动手，否则热点起来后在途的 CONNECTING 仍会推进，
+// 连上就把人从配网页面踢走（/api/portal 的经典症状）
+inline void startPortal() {
+  connStep = ConnStep::IDLE;
+  portalExitAtMs = 0;
+  net.op = WifiOp::NONE;
+  net.portal = true;
+  net.phase = WifiPhase::OFFLINE;
+  uiDirty = true;
+  enterAPMode();
+  drawPortalMain();
+  drawOled();
 }
 
 // 仅开机使用：发起连接并同步等待状态机走完（开机画面本来就阻塞，与原版一致）

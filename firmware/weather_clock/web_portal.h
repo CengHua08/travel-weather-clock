@@ -42,7 +42,7 @@ small{color:#5e7397}
 <small>免费天气接口只支持地级市；想要区县级显示请手填"显示位置"，自动定位返回市级</small></div>
 
 <h2>背光亮度</h2>
-<div class="card"><div class="row"><input type="range" id="br" min="0" max="100">
+<div class="card"><div class="row"><input type="range" id="br" min="5" max="100">
 <span id="brv"></span><button onclick="setBright()">应用</button></div></div>
 
 <h2>场景预览</h2>
@@ -71,19 +71,23 @@ small{color:#5e7397}
 
 <script>
 const $=id=>document.getElementById(id);
+let dirty={city:0,disp:0,br:0};   // 用户已编辑未保存的字段：3s 轮询不得覆盖
 async function st(){try{const r=await fetch('/api/status');const d=await r.json();
 $('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
 $('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
-$('ip').textContent=d.ip;$('br').value=d.bright;$('brv').textContent=d.bright+'%';
+$('ip').textContent=d.ip;
+if(!dirty.br&&document.activeElement!==$('br')){$('br').value=d.bright;$('brv').textContent=d.bright+'%'}
 $('in').textContent=d.inTemp>-99?(d.inTemp+'℃ / '+d.inRh+'%'):'--';
 $('lux').textContent=d.lux>=0?d.lux+' lx':'--';
-$('cityIn').value=d.city||'';$('dispIn').value=d.disp||'';
+if(!dirty.city&&document.activeElement!==$('cityIn'))$('cityIn').value=d.city||'';
+if(!dirty.disp&&document.activeElement!==$('dispIn'))$('dispIn').value=d.disp||'';
 let m=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');
 if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;}catch(e){}}
 async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
-async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
+async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});
+if(r.ok){dirty.city=0;dirty.disp=0}alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
-async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(!r.ok)alert(r.msg||'保存失败')}
+async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(r.ok)dirty.br=0;else alert(r.msg||'保存失败')}
 async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败')}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
@@ -92,16 +96,21 @@ alert('正在后台连接 '+$('ssid').value+'，结果会弹窗提示');watchWif
 async function watchWifi(){let n=0;const t=setInterval(async()=>{try{const d=await(await fetch('/api/status')).json();
 if(d.wifiOp=='ok'){clearInterval(t);alert('已连接 '+d.wifiOpSsid+'，IP '+d.ip);st()}
 else if(d.wifiOp=='fail'){clearInterval(t);alert('连接 '+d.wifiOpSsid+' 失败，已保留原WiFi配置');st()}
-else if(++n>20){clearInterval(t);alert('连接超时，请稍后查看状态栏');st()}}catch(e){}},1500)}
+else if(++n>20){clearInterval(t);alert('连接超时，请稍后查看状态栏');st()}}
+catch(e){if(++n>20){clearInterval(t);alert('设备已切换网络，请重新连接后查看状态');}}},1500)}
 async function scan(){const r=await fetch('/api/scan');const d=await r.json();
 const sel=$('ssidSel');sel.textContent='';
-if(d.scanning){const o=document.createElement('option');o.textContent='扫描中...';sel.appendChild(o);setTimeout(scan,1000);return}
+if(d.scanning){const o=document.createElement('option');o.textContent=d.msg||'扫描中...';sel.appendChild(o);setTimeout(scan,1000);return}
 const list=d.list||[];
 const head=document.createElement('option');head.value='';head.textContent='— 共 '+list.length+' 个，点选 —';sel.appendChild(head);
 list.forEach(s=>{const o=document.createElement('option');o.value=s.s;o.textContent=s.s+' ('+s.q+'dBm)';sel.appendChild(o)})}
-async function portal(){if(confirm('将断开当前WiFi并开启配网热点，继续？')){await post('/api/portal',{});location.href='http://192.168.4.1/'}}
+async function portal(){if(!confirm('将断开当前WiFi并开启配网热点，继续？'))return;
+try{await post('/api/portal',{})}catch(e){}
+alert('已进入配网模式：手机连接热点 WeatherClock-XXXX（密码 12345678）后访问 http://192.168.4.1')}
 async function reboot(){if(confirm('重启设备？')){await post('/api/reboot',{})}}
-$('br').addEventListener('input',()=>{$('brv').textContent=$('br').value+'%'});
+$('br').addEventListener('input',()=>{dirty.br=1;$('brv').textContent=$('br').value+'%'});
+$('cityIn').addEventListener('input',()=>{dirty.city=1});
+$('dispIn').addEventListener('input',()=>{dirty.disp=1});
 $('ssidSel').addEventListener('change',()=>{$('ssid').value=$('ssidSel').value});
 st();setInterval(st,3000);
 </script></body></html>)rawliteral";
@@ -168,7 +177,10 @@ void setupServerRoutes() {
     doc["lux"]    = sen.bhOk ? (int)roundf(sen.lux) : -1;
     doc["sensorOk"] = (sen.shtOk && sen.bhOk);
     doc["rssi"]   = WiFi.RSSI();
-    doc["ip"]     = net.portal ? WiFi.softAPIP().toString()
+    // 配网成功到关热点之间（portalExitPending）：STA 已拿到 IP，前端要显示的是它，
+    // 而不是 192.168.4.1（否则"已连接"弹窗给出的是热点地址）
+    bool staUp = (WiFi.status() == WL_CONNECTED);
+    doc["ip"]     = net.portal ? (staUp ? WiFi.localIP().toString() : WiFi.softAPIP().toString())
                                : (net.phase == WifiPhase::ONLINE ? WiFi.localIP().toString() : "-");
     doc["heap"]   = ESP.getFreeHeap() / 1024;
     uint32_t up = millis() / 1000;
@@ -188,10 +200,17 @@ void setupServerRoutes() {
   server.on("/api/city", HTTP_POST, [] {
     String c = server.arg("city"), d2 = server.arg("disp");
     c.trim(); d2.trim();
-    if (!c.length() || c.length() > 20) { sendResult(400, false, "天气城市为1-7个汉字(地级市)", nullptr, nullptr); return; }
-    if (d2.length() > 36) d2 = d2.substring(0, 36);
+    // 按码点校验，不按字节（"7 个汉字"=21 字节，旧的 >20 会误拒 7 字地级市/自治州）；
+    // 同时卡字节上限：7 个 4 字节字符=28 字节 > CFG_CITY_LEN-1，snprintf 会截出半个字符
+    int cn = utf8Chars(c.c_str());
+    if (cn < 1 || cn > 7 || c.length() >= CFG_CITY_LEN) {
+      sendResult(400, false, "天气城市为1-7个汉字(地级市)", nullptr, nullptr); return;
+    }
+    // 显示名同样按码点截断到 7 字：右面板 116px 只放得下 7 个汉字，超长会溢出屏幕
+    char dt[CFG_DISP_LEN];
+    utf8Trunc(dt, sizeof(dt), d2.length() ? d2.c_str() : c.c_str(), 7);
     snprintf(cfg.city, sizeof(cfg.city), "%s", c.c_str());
-    snprintf(cfg.disp, sizeof(cfg.disp), "%s", d2.length() ? d2.c_str() : c.c_str());
+    snprintf(cfg.disp, sizeof(cfg.disp), "%s", dt);
     bool saved = saveConfig(cfg);
     cfgVer++;   // 城市变更：在途的旧城市结果将判过期丢弃（R3）
     bool accepted = requestWeatherFetch(cfg.city, cfg.disp);
@@ -214,18 +233,27 @@ void setupServerRoutes() {
     String s = server.arg("ssid"), p = server.arg("pass");
     s.trim();
     if (!s.length() || s.length() > 32) { sendResult(400, false, "WiFi名称不合法", nullptr, nullptr); return; }
+    // 连点会打断在途连接（WiFi.disconnect + 重扫），必须互斥
+    if (connBusy() || portalExitPending()) { sendResult(409, false, "正在切换网络，请稍候", nullptr, nullptr); return; }
     connStart(s.c_str(), p.c_str(), 15000, net.portal, true);
     sendResult(200, true, "正在后台连接，请留意状态栏结果", nullptr, nullptr);
     Serial.printf("WiFi切换请求: %s\n", s.c_str());
   });
 
-  // 非阻塞扫描：第一次触发，之后轮询收结果
+  // 非阻塞扫描：第一次触发，之后轮询收结果。STA 模式也放行——"搬到新环境看看
+  // 周围有哪些网"正是主用例，旧的直接返回空列表会让用户以为设备坏了；
+  // 但连接/退配网进行中必须拒绝，否则两方会抢同一份 WiFi.scanComplete 结果
   server.on("/api/scan", HTTP_GET, [] {
     JsonDocument doc;
-    if (!net.portal) { doc["scanning"] = false; doc["list"].to<JsonArray>(); String out; serializeJson(doc, out); server.send(200, "application/json", out); return; }
     JsonArray arr = doc["list"].to<JsonArray>();
-    bool busy = scanCollect(arr, 15);
-    doc["scanning"] = busy;
+    bool scanning;
+    if (connBusy() || portalExitPending()) {
+      scanning = true;
+      doc["msg"] = "正在切换网络，请稍候";
+    } else {
+      scanning = scanCollect(arr, 15);
+    }
+    doc["scanning"] = scanning;
     String out; serializeJson(doc, out);
     server.send(200, "application/json", out);
   });
@@ -259,8 +287,10 @@ void setupServerRoutes() {
   });
 
   server.on("/api/portal", HTTP_POST, [] {
-    startPortal();
+    // 先回包再切模式：热点一起来当前连接就断了，前端 await 会以为请求失败
     sendResult(200, true, nullptr, nullptr, nullptr);
+    delay(200);
+    startPortal();
   });
 
   server.on("/api/reboot", HTTP_POST, [] {

@@ -5,8 +5,6 @@
 #include "app_state.h"
 #include "display_panel.h"
 
-// 场景引擎重绘文字区（display_ui 实现，避免循环包含只声明）
-void redrawText();
 // 条带文字合批：把与本带相交的文字画进条带精灵（y0 = 本带顶端屏幕 y）
 void drawBandText(lgfx::LovyanGFX& g, int y0);
 
@@ -22,23 +20,15 @@ LGFX_Sprite band(&tft);   // 320x40 带状精灵，整屏分 8 条推送
 bool bandOK = false;
 int  driftStep = 0;
 
-// 云位置表：{基准x, y, rx, ry}（避开时钟区 y<58 与日期区 y64-92）
-struct CloudDef { int16_t x, y, rx, ry; };
-const CloudDef cloudsByScene[][4] = {
-  /*SUNNY*/   { {90,105,26,11}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} },
-  /*CLOUDY*/  { {70,95,30,12}, {150,125,24,10}, {36,148,20,9}, {0,0,0,0} },
-  /*OVERCAST*/{ {50,70,34,13}, {140,95,30,12}, {90,135,28,11}, {180,110,26,10} },
-  /*RAIN*/    { {80,85,34,13}, {160,95,28,11}, {0,0,0,0}, {0,0,0,0} },
-  /*SNOW*/    { {90,75,32,12}, {165,100,26,10}, {0,0,0,0}, {0,0,0,0} },
-  /*NIGHT*/   { {0,0,0,0}, {0,0,0,0}, {0,0,0,0}, {0,0,0,0} },
-};
+// 云的实际走势在 drawSceneShapes() 里按场景 + driftStep 现算，这里不再保留静态位置表
 // 城市建筑：{x, w, h}（基线 y=200，控制在 x<192 避开天气面板区）
 const int16_t buildings[][3] = {
   {4,20,30},{30,14,50},{50,22,34},{78,16,58},{100,20,38},
   {126,14,28},{146,18,44},{170,22,32},
 };
-// 星星位置（夜，活动区 y92-198 左半屏）
-const int16_t stars[][2] = { {24,96},{66,120},{118,92},{150,148},{102,166},{184,112},{38,150},{132,178} };
+// 星星位置（夜）：只放净空天区 y96-134。最高楼顶在 142、日期区到 y92，
+// 旧表有 3 颗（102,166 / 132,178 / 38,150）落在楼体内部，夜景时楼墙正中会闪点
+const int16_t stars[][2] = { {24,96},{66,112},{118,96},{150,126},{84,102},{184,112},{38,134},{132,120} };
 // 雨雪粒子
 struct Drop { int x, y, v; };
 Drop drops[14];
@@ -226,30 +216,43 @@ void sceneInit() {
   applyPalette();
 }
 
+// 该 x 列的建筑顶边 y（无建筑 = 地表 200）：雨雪落到屋顶即复位，
+// 否则擦除时按天空色涂抹会直接在楼体上抠出一个个方块洞
+inline int buildingTopAt(int x) {
+  int top = 200;
+  for (auto& b : buildings)
+    if (x >= b[0] && x < b[0] + b[1] && 200 - b[2] < top) top = 200 - b[2];
+  return top;
+}
+
 void precipInit() {
   for (auto& d : drops) {
     d.x = random(4, 186);
-    d.y = random(100, 150);
+    d.y = random(112, 128);      // 云底最高在 y110，且不越过最高楼顶(142)
     d.v = 6;
   }
 }
 
-void precipTick() {   // 100ms 一次：雨/雪（活动区 y100-163，避开建筑与文字）
+void precipTick() {   // 100ms 一次：雨/雪（只在云下净空区，避开云层/楼体/山丘）
   bool snow = (curScene == SC_SNOW);
+  int w = snow ? 3 : 2, h = snow ? 3 : 7;
   dropTick++;
   for (int i = 0; i < 14; i++) {
     auto& d = drops[i];
-    tft.fillRect(d.x, d.y, snow ? 3 : 2, snow ? 3 : 7, skyColor(d.y));
+    tft.fillRect(d.x, d.y, w, h, skyColor(d.y));   // 擦旧位置：该处必为天空（见下方不变量）
     d.y += d.v;
     if (snow) d.x += (dropTick / 3 + i) % 3 - 1;   // 雪花横向摆动
     if (d.x < 2) d.x = 2;
     if (d.x > 186) d.x = 186;
-    if (d.y > 156) {
+    int limit = buildingTopAt(d.x);                 // 落到屋顶
+    if (limit > buildingTopAt(d.x + w - 1)) limit = buildingTopAt(d.x + w - 1);
+    if (limit > 163) limit = 163;                   // 原活动区下限，避开 y168 起的山丘
+    if (d.y + h > limit) {                          // 落地：回云下重下
       d.x = random(4, 186);
       d.y = 112;
       d.v = snow ? random(2, 4) : random(6, 10);
     }
-    tft.fillRect(d.x, d.y, snow ? 3 : 2, snow ? 3 : 7, gRain);
+    tft.fillRect(d.x, d.y, w, h, gRain);
   }
 }
 
