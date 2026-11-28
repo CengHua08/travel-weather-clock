@@ -87,7 +87,7 @@ void loop() {
   WeatherUpdate u;
   if (pollWeatherUpdate(u)) {
     if (commitWeatherUpdate(u)) {
-      if (!net.portal) { drawWeatherPanel(); drawStatus(); }
+      if (!net.portal) updateScene(true);
     } else if (wx.phase != WeatherPhase::FETCHING) {
       // 过期结果丢弃后补发刷新；但若当前版本已有请求在途（/api/city 已经发过），
       // 再发一次就是同一城市连查两遍，白白多烧一次配额
@@ -129,12 +129,17 @@ void loop() {
     struct tm t;
     if (getLocalTime(&t, 0)) {
       if (!net.timeValid) { net.timeValid = true; uiDirty = true; }  // 首次同步成功，整屏补日期
-      static int lastSec = -1;
+      static int lastSec = -1, lastMin = -1;
       if (t.tm_sec != lastSec) {
         lastSec = t.tm_sec;
         if (!net.portal) {
-          drawClock();
-          if (t.tm_sec == 0) { drawDate(); drawStatus(); }
+          if (t.tm_min != lastMin) {
+            lastMin = t.tm_min;
+            drawClock();
+            if (t.tm_sec == 0) { drawDate(); drawStatus(); }
+          } else {
+            drawClockSecOnly();
+          }
           if (t.tm_min == 0 && t.tm_sec == 0)
             configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
         }
@@ -162,21 +167,28 @@ void loop() {
     connStart(cfg.ssid, cfg.pass, 8000, true, false, false);
   }
 
-  // 云漂移：每 2s 整场重绘（renderScene 内含文字补画）
+  // 云漂移 / 日光呼吸：每 300ms 仅重绘场景动画区（y<200），顺滑不闪底栏
   static uint32_t lastDrift = 0;
-  if (!net.portal && bandOK && millis() - lastDrift >= 2000) {
+  if (!net.portal && bandOK && (hasClouds() || curDay != DayPhase::NIGHT) && millis() - lastDrift >= 300) {
     lastDrift = millis();
-    if (curScene != SC_NIGHT) { driftStep++; renderScene(); }
+    driftStep++;
+    renderAnimFrame();
   }
-  // 雨雪粒子 100ms
+  // 雨雪粒子 75ms
   static uint32_t lastPrecip = 0;
-  if (!net.portal && (curScene == SC_RAIN || curScene == SC_SNOW) && millis() - lastPrecip >= 100) {
+  if (!net.portal && hasPrecip() && millis() - lastPrecip >= 75) {
     lastPrecip = millis();
     precipTick();
   }
-  // 星星闪烁 900ms
+  // 雷阵雨闪电 80ms
+  static uint32_t lastThunder = 0;
+  if (!net.portal && curWx == WeatherKind::THUNDER && millis() - lastThunder >= 80) {
+    lastThunder = millis();
+    thunderTick();
+  }
+  // 星星异步呼吸闪烁 450ms
   static uint32_t lastStar = 0;
-  if (!net.portal && curScene == SC_NIGHT && millis() - lastStar >= 900) {
+  if (!net.portal && isNightStars() && millis() - lastStar >= 450) {
     lastStar = millis();
     starTwinkle();
   }
@@ -186,5 +198,5 @@ void loop() {
     updateScene(true);           // 全量重绘（可能刚从配网页面切回）
     drawOled();
   }
-  delay(50);
+  delay(30);
 }

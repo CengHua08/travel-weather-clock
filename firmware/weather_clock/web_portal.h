@@ -16,8 +16,9 @@ h1{font-size:20px}h2{font-size:15px;color:#8fb8e8;margin:18px 0 8px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .k{color:#7fa0c4;font-size:12px}.v{font-size:16px;font-weight:600}
 input{background:#0d1420;color:#e8eef7;border:1px solid #33415e;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin:4px 0}
-button{background:#2d7dd2;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 2px;font-size:14px}
+button{background:#2d7dd2;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 2px;font-size:14px;cursor:pointer}
 button.gray{background:#3a4a63}button.orange{background:#c25e1e}
+button.active{background:#2d7dd2;box-shadow:0 0 0 2px #7cc4ff}
 .row{display:flex;gap:6px;align-items:center}#br{flex:1}
 small{color:#5e7397}
 </style></head><body>
@@ -47,13 +48,15 @@ small{color:#5e7397}
 
 <h2>场景预览</h2>
 <div class="card">
-<button class="gray" onclick="setScene(0)">晴</button>
-<button class="gray" onclick="setScene(1)">多云</button>
-<button class="gray" onclick="setScene(2)">阴</button>
-<button class="gray" onclick="setScene(3)">雨</button>
-<button class="gray" onclick="setScene(4)">雪</button>
-<button class="gray" onclick="setScene(5)">夜</button>
-<button class="orange" onclick="setScene('auto')">恢复自动</button>
+<button class="gray sc-btn" data-sc="0" onclick="setScene(0)">晴</button>
+<button class="gray sc-btn" data-sc="1" onclick="setScene(1)">多云</button>
+<button class="gray sc-btn" data-sc="2" onclick="setScene(2)">阴</button>
+<button class="gray sc-btn" data-sc="3" onclick="setScene(3)">雨</button>
+<button class="gray sc-btn" data-sc="4" onclick="setScene(4)">雪</button>
+<button class="gray sc-btn" data-sc="5" onclick="setScene(5)">夜</button>
+<button class="gray sc-btn" data-sc="6" onclick="setScene(6)">雷雨</button>
+<button class="gray sc-btn" data-sc="7" onclick="setScene(7)">雾霾</button>
+<button class="orange sc-btn" data-sc="auto" onclick="setScene('auto')">恢复自动</button>
 <small>手动预览某场景用于演示；恢复自动后随真实天气与昼夜联动</small></div>
 
 <h2>WiFi 配置（换环境用）</h2>
@@ -82,13 +85,17 @@ $('lux').textContent=d.lux>=0?d.lux+' lx':'--';
 if(!dirty.city&&document.activeElement!==$('cityIn'))$('cityIn').value=d.city||'';
 if(!dirty.disp&&document.activeElement!==$('dispIn'))$('dispIn').value=d.disp||'';
 let m=d.mode=='ap'?'● 配网模式（无网络）':(d.online?'● 在线':'● 离线');
-if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;}catch(e){}}
+if(d.netMsg)m+=' | '+d.netMsg;$('mode').textContent=m;
+document.querySelectorAll('.sc-btn').forEach(b=>{
+  const target=d.sceneAuto?'auto':String(d.scene);
+  b.classList.toggle('active',b.dataset.sc===target);
+});}catch(e){}}
 async function post(u,d){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(d)});return r.json()}
 async function setCity(){const r=await post('/api/city',{city:$('cityIn').value,disp:$('dispIn').value});
 if(r.ok){dirty.city=0;dirty.disp=0}alert(r.ok?(r.msg||'已保存，正在刷新天气'):'失败: '+(r.msg||''));st()}
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
 async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(r.ok)dirty.br=0;else alert(r.msg||'保存失败')}
-async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败')}
+async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败');else st()}
 async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
 const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
 if(!r.ok)return alert(r.msg||'请求失败');
@@ -109,6 +116,7 @@ try{await post('/api/portal',{})}catch(e){}
 alert('已进入配网模式：手机连接热点 WeatherClock-XXXX（密码 12345678）后访问 http://192.168.4.1')}
 async function reboot(){if(confirm('重启设备？')){await post('/api/reboot',{})}}
 $('br').addEventListener('input',()=>{dirty.br=1;$('brv').textContent=$('br').value+'%'});
+$('br').addEventListener('change',()=>setBright());
 $('cityIn').addEventListener('input',()=>{dirty.city=1});
 $('dispIn').addEventListener('input',()=>{dirty.disp=1});
 $('ssidSel').addEventListener('change',()=>{$('ssid').value=$('ssidSel').value});
@@ -171,6 +179,8 @@ void setupServerRoutes() {
     doc["weather"] = wx.hasData ? wx.text : "--";
     doc["temp"]   = wx.hasData ? wx.temp : -99;
     doc["bright"] = cfg.bright;
+    doc["scene"]  = activeSceneId();
+    doc["sceneAuto"] = (sceneOverride < 0);
     // 传感器：失败用哨兵值（-99 / -1），前端据此显示 "--"
     doc["inTemp"] = sen.shtOk ? roundf(sen.tempC * 10) / 10.0f : -99;
     doc["inRh"]   = sen.shtOk ? (int)roundf(sen.rh) : -1;
@@ -272,15 +282,16 @@ void setupServerRoutes() {
     sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
   });
 
-  // 场景预览（演示用）：v=0晴 1多云 2阴 3雨 4雪 5夜；v=auto 恢复自动联动
+  // 场景预览（演示用）：v=0晴 1多云 2阴 3雨 4雪 5夜 6雷雨 7雾霾；v=auto 恢复自动联动
   server.on("/api/scene", HTTP_POST, [] {
     String v = server.arg("v"); v.trim();
     if (v == "auto" || !v.length()) {
       sceneOverride = -1;
     } else {
-      int n = v.toInt();
-      if (n < 0 || n > 5) { sendResult(400, false, "取值 0-5 或 auto", nullptr, nullptr); return; }
-      sceneOverride = n;
+      if (v.length() != 1 || v[0] < '0' || v[0] > '7') {
+        sendResult(400, false, "取值 0-7 或 auto", nullptr, nullptr); return;
+      }
+      sceneOverride = v[0] - '0';
     }
     updateScene(true);
     sendResult(200, true, nullptr, nullptr, nullptr);

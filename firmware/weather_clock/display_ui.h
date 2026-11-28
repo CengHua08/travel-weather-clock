@@ -1,10 +1,8 @@
 #pragma once
-// ============ 显示内容层：时钟/日期/天气面板/状态行/OLED ============
+// ============ 显示内容层：时钟/日期/磨砂天气卡/状态行/配网二维码/OLED ============
 // 只读取 cfg / wx / net / sen，不写任何网络状态
 //
-// 双模式绘制：每个函数都有 *To(g, y0) 版本——把内容画到任意绘制目标（大屏 tft 或
-// 320x40 条带精灵 band），y0 是该目标顶端对应的屏幕绝对 y。场景每秒整屏重绘时，
-// 文字在 pushSprite 之前就合入条带，屏幕上不再出现"文字被擦掉再补回"的闪动。
+// 双模式绘制：*To(g, y0) 支持大屏 tft（y0=0）与 320x40 条带精灵 band（y0=条带起始 y）
 #include <WiFi.h>
 #include "app_state.h"
 #include "cn_draw.h"
@@ -17,86 +15,233 @@
 #define C_DIM    0x7BCF
 #define C_ACCENT 0x05DF
 #define C_WARN   0xFD20
+#define C_OK     0x3E8C
 
-// ============ 传感器两行（天气面板下半）============
-// 室内温湿度与城市天气并排对比，另加环境光照；读取失败显示 "--"，不占主功能
-void drawSensorPanelTo(lgfx::LovyanGFX& g, int y0) {
-  if (net.portal) return;
-  paintSkyRectTo(g, 196, 118, 124, 44, y0);
-  g.fillRect(192, 118 - y0, 2, 44, C_DIM);
-  char b[24];
-  if (sen.shtOk) snprintf(b, sizeof(b), "室 %.1f℃ %.0f%%", sen.tempC, sen.rh);
-  else           snprintf(b, sizeof(b), "室 --");
-  drawCNTextT(g, 204, 120 - y0, b, gFg);
-  if (sen.bhOk) snprintf(b, sizeof(b), "光照 %.0flx", sen.lux);
-  else          snprintf(b, sizeof(b), "光照 --");
-  drawCNTextT(g, 204, 142 - y0, b, gAcc);
+// 室内舒适度评级（结合温湿度，返回短词与高亮色）
+inline const char* comfortLabel(uint16_t& col) {
+  if (!sen.shtOk) { col = gCardDim; return "--"; }
+  if (sen.tempC < 16.0f) { col = RGB565(110,200,255); return "偏冷"; }
+  if (sen.tempC > 29.0f) { col = C_WARN;               return "闷热"; }
+  if (sen.rh < 35.0f)    { col = RGB565(255,204,96);  return "干燥"; }
+  if (sen.rh > 75.0f)    { col = RGB565(100,216,245); return "潮湿"; }
+  col = RGB565(106,232,148);
+  return "舒适";
 }
 
-// ============ 天气面板（右上）============
-void drawWeatherPanelTo(lgfx::LovyanGFX& g, int y0) {
-  paintSkyRectTo(g, 196, 0, 124, 200, y0);
-  g.fillRect(192, 0 - y0, 2, 192, C_DIM);
-  drawCNTextT(g, 204, 10 - y0, wx.hasData ? wx.city : cfg.disp, gFg, 7);   // 116px 只放得下 7 字
-  drawCNTextT(g, 204, 34 - y0, wx.hasData ? wx.text : "--", gFg, 7);   // 天气词同样限 7 字
-  if (wx.hasData) {
+// ============ 24x24 矢量天气图标（在右侧卡片内绘制）============
+void drawWeatherIconTo(lgfx::LovyanGFX& g, int x, int y, WeatherKind wk, DayPhase dp) {
+  const uint16_t cSun   = RGB565(255,206,68);
+  const uint16_t cMoon  = RGB565(240,244,255);
+  const uint16_t cCloud = RGB565(228,236,248);
+  const uint16_t cDarkC = RGB565(146,162,184);
+  const uint16_t cDrop  = RGB565(96,192,255);
+  const uint16_t cBolt  = RGB565(255,222,72);
+
+  auto miniCloud = [&](int cx, int cy, uint16_t col) {
+    g.fillCircle(cx - 5, cy + 2, 4, col);
+    g.fillCircle(cx + 1, cy - 1, 5, col);
+    g.fillCircle(cx + 6, cy + 2, 4, col);
+    g.fillRect(cx - 5, cy + 2, 12, 5, col);
+  };
+
+  switch (wk) {
+    case WeatherKind::CLEAR:
+      if (dp == DayPhase::NIGHT) {
+        g.fillCircle(x + 12, y + 12, 8, cMoon);
+        g.fillCircle(x + 16, y + 9, 7, cardColor(y + 9));
+        g.fillRect(x + 4, y + 5, 2, 2, cSun);
+      } else {
+        g.fillCircle(x + 12, y + 12, 6, cSun);
+        for (int a = 0; a < 8; a++) {
+          float rad = a * 0.7854f;
+          g.drawLine(x + 12 + (int)(cosf(rad) * 8),  y + 12 + (int)(sinf(rad) * 8),
+                     x + 12 + (int)(cosf(rad) * 11), y + 12 + (int)(sinf(rad) * 11), cSun);
+        }
+      }
+      break;
+    case WeatherKind::CLOUDY:
+      if (dp == DayPhase::NIGHT) {
+        g.fillCircle(x + 15, y + 8, 5, cMoon);
+        g.fillCircle(x + 18, y + 6, 4, cardColor(y + 6));
+      } else {
+        g.fillCircle(x + 15, y + 8, 5, cSun);
+      }
+      miniCloud(x + 10, y + 12, cCloud);
+      break;
+    case WeatherKind::OVERCAST:
+      miniCloud(x + 13, y + 8,  cDarkC);
+      miniCloud(x + 9,  y + 12, cCloud);
+      break;
+    case WeatherKind::RAIN:
+      miniCloud(x + 11, y + 9, cDarkC);
+      g.drawLine(x + 7,  y + 17, x + 5,  y + 22, cDrop);
+      g.drawLine(x + 12, y + 17, x + 10, y + 22, cDrop);
+      g.drawLine(x + 17, y + 17, x + 15, y + 22, cDrop);
+      break;
+    case WeatherKind::SNOW:
+      miniCloud(x + 11, y + 9, cCloud);
+      g.fillCircle(x + 6,  y + 19, 1, TFT_WHITE);
+      g.fillCircle(x + 12, y + 21, 1, TFT_WHITE);
+      g.fillCircle(x + 17, y + 18, 1, TFT_WHITE);
+      break;
+    case WeatherKind::THUNDER:
+      miniCloud(x + 11, y + 8, cDarkC);
+      g.drawLine(x + 12, y + 14, x + 9,  y + 19, cBolt);
+      g.drawLine(x + 9,  y + 19, x + 13, y + 19, cBolt);
+      g.drawLine(x + 13, y + 19, x + 10, y + 23, cBolt);
+      break;
+    case WeatherKind::HAZE:
+      g.fillRoundRect(x + 3, y + 6,  18, 2, 1, cDarkC);
+      g.fillRoundRect(x + 5, y + 11, 16, 2, 1, cCloud);
+      g.fillRoundRect(x + 2, y + 16, 19, 2, 1, cDarkC);
+      break;
+  }
+}
+
+// ============ 传感器面板（右侧卡片下半 y=120..205）============
+void drawSensorPanelTo(lgfx::LovyanGFX& g, int y0, bool paintBg = false, int bandH = 40) {
+  if (net.portal) return;
+  int y1 = y0 + bandH;
+  if (y1 <= 118 || y0 >= 206) return;
+  if (paintBg) paintCardRectTo(g, CARD_X + 2, 120, CARD_W - 4, 86, y0, bandH);
+
+  char b[24];
+  if (y0 < 142 && y1 > 124) {
+    if (sen.shtOk) snprintf(b, sizeof(b), "室内 %.1f℃", sen.tempC);
+    else           snprintf(b, sizeof(b), "室内 --");
+    drawCNTextT(g, 206, 125 - y0, b, gCardFg);
+  }
+  if (y0 < 162 && y1 > 144) {
+    if (sen.shtOk) snprintf(b, sizeof(b), "湿度 %.0f%%", sen.rh);
+    else           snprintf(b, sizeof(b), "湿度 --");
+    drawCNTextT(g, 206, 145 - y0, b, gCardDim);
+    uint16_t cCol;
+    const char* cl = comfortLabel(cCol);
+    if (sen.shtOk) drawCNTextT(g, 276, 145 - y0, cl, cCol);
+  }
+  if (y0 < 182 && y1 > 164) {
+    if (sen.bhOk) snprintf(b, sizeof(b), "光照 %.0flx", sen.lux);
+    else          snprintf(b, sizeof(b), "光照 --");
+    drawCNTextT(g, 206, 165 - y0, b, gCardAcc);
+  }
+  if (y0 < 204 && y1 > 184) {
+    if (wx.hasData && sen.shtOk) {
+      int diff = (int)roundf(sen.tempC - (float)wx.temp);
+      snprintf(b, sizeof(b), "温差 %+d℃", diff);
+      drawCNTextT(g, 206, 185 - y0, b, gCardDim);
+    } else {
+      drawCNTextT(g, 206, 185 - y0, sceneOverride >= 0 ? "演示预览" : "实时联动", gCardDim);
+    }
+  }
+}
+
+// ============ 天气卡片面板（右侧 y=8..206）============
+void drawWeatherPanelTo(lgfx::LovyanGFX& g, int y0, bool paintBg = false, int bandH = 40) {
+  int y1 = y0 + bandH;
+  if (y1 <= CARD_Y || y0 >= CARD_Y + CARD_H) return;
+  if (paintBg) drawFrostedCardBg(g, y0, bandH);
+
+  if (y0 < 30 && y1 > 10)
+    drawCNTextT(g, 206, 12 - y0, wx.hasData ? wx.city : cfg.disp, gCardFg, 6);
+
+  if (y0 < 60 && y1 > 34) {
+    drawWeatherIconTo(g, 206, 35 - y0, curWx, curDay);
+    drawCNTextT(g, 234, 39 - y0, wx.hasData ? wx.text : "--", gCardFg, 5);
+  }
+
+  if (y0 < 104 && y1 > 64 && wx.hasData) {
     g.setFont(&lgfx::fonts::Font6);
-    g.setTextColor(C_WARN);
-    g.setCursor(204, 62 - y0);
+    g.setTextColor(gTempCol);
+    g.setCursor(206, 66 - y0);
     g.printf("%d", wx.temp);
     int w = g.textWidth(String(wx.temp).c_str());
-    drawCNTextT(g, 204 + w + 6, 70 - y0, "℃", C_WARN);
+    int cx = 206 + w + 6;
+    if (cx < 292) {
+      g.drawCircle(cx, 72 - y0, 3, gTempCol);
+      g.setFont(&lgfx::fonts::Font4);
+      g.setCursor(cx + 5, 68 - y0);
+      g.print("C");
+    }
   }
-  // 最近一次尝试状态用小字提示，不遮已有效的数据
-  paintSkyRectTo(g, 204, 100, 116, 18, y0);
-  if (wx.phase == WeatherPhase::FETCHING)
-    drawCNTextT(g, 204, 100 - y0, wx.hasData ? "刷新中" : "获取中", C_WARN);
-  else if (wx.phase == WeatherPhase::FAILED && wx.err[0])
-    drawCNTextT(g, 204, 100 - y0, wx.err, C_WARN);
-  drawSensorPanelTo(g, y0);
+
+  if (y0 < 118 && y1 > 102) {
+    if (wx.phase == WeatherPhase::FETCHING)
+      drawCNTextT(g, 206, 102 - y0, wx.hasData ? "刷新中" : "获取中", C_WARN);
+    else if (wx.phase == WeatherPhase::FAILED && wx.err[0])
+      drawCNTextT(g, 206, 102 - y0, wx.err, C_WARN, 6);
+  }
+
+  if (y0 < 120 && y1 > 117)
+    g.fillRect(206, 118 - y0, 102, 1, gCardBorder);
+
+  drawSensorPanelTo(g, y0, false, bandH);
 }
 
-// ============ 大时钟（左上）============
-void drawClockTo(lgfx::LovyanGFX& g, int y0) {
-  paintSkyRectTo(g, 8, 8, 148, 50, y0);       // 时钟区补天空底（避开 y35+ 的太阳/月亮）
-  paintSkyRectTo(g, 160, 8, 32, 26, y0);      // 秒区补天空底
-  g.setFont(&lgfx::fonts::Font7);             // 48px 数码管风格
-  g.setTextColor(gFg);
-  g.setCursor(8, 8 - y0);
+// ============ 大时钟（左上，加 1px 投影，条带合成不抹云层）============
+void drawClockTo(lgfx::LovyanGFX& g, int y0, bool drawHM = true, bool drawSec = true) {
   struct tm t;
-  if (net.timeValid && getLocalTime(&t, 0)) {
+  bool ok = net.timeValid && getLocalTime(&t, 0);
+  if (drawHM) {
+    g.setFont(&lgfx::fonts::Font7);
     char buf[8];
-    strftime(buf, sizeof(buf), "%H:%M", &t);
+    if (ok) strftime(buf, sizeof(buf), "%H:%M", &t);
+    else    snprintf(buf, sizeof(buf), "--:--");
+    g.setTextColor(gShadow);
+    g.setCursor(9, 9 - y0);
     g.print(buf);
-    g.setFont(&lgfx::fonts::Font4);
-    g.setTextColor(gAcc);
-    g.setCursor(160, 8 - y0);
-    g.printf("%02d", t.tm_sec);
-    return;
+    g.setTextColor(gFg);
+    g.setCursor(8, 8 - y0);
+    g.print(buf);
   }
-  g.print("--:--");
+  if (drawSec && ok) {
+    g.setFont(&lgfx::fonts::Font4);
+    g.setTextColor(gShadow);
+    g.setCursor(161, 11 - y0);
+    g.printf("%02d", t.tm_sec);
+    g.setTextColor(gAcc);
+    g.setCursor(160, 10 - y0);
+    g.printf("%02d", t.tm_sec);
+  }
 }
 
 void drawDateTo(lgfx::LovyanGFX& g, int y0) {
-  paintSkyRectTo(g, 0, 64, 192, 28, y0);      // 日期区补天空底
   struct tm t;
   if (!net.timeValid || !getLocalTime(&t, 0)) return;
   char d[16];
   strftime(d, sizeof(d), "%Y-%m-%d", &t);
-  const char* wk = "日一二三四五六";                    // tm_wday 0=周日, 每字 3 字节
+  const char* wk = "日一二三四五六";
   int off = (t.tm_wday % 7) * 3;
   char day[4];
-  memcpy(day, wk + off, 3);                            // 只取一个完整汉字
+  memcpy(day, wk + off, 3);
   day[3] = 0;
   char wd[12];
   snprintf(wd, sizeof(wd), "星期%s", day);
-  int x = drawCNTextT(g, 8, 72 - y0, d, gFg);
-  drawCNTextT(g, x + 8, 72 - y0, wd, gFg);
+  // 透明叠画 + 1px 暗影，云朵飘过日期背后时不被切成直角矩形缺口
+  int x = drawCNTextT(g, 8, 67 - y0, d, gFg, 0, true, gShadow);
+  drawCNTextT(g, x + 8, 67 - y0, wd, gFg, 0, true, gShadow);
 }
 
-// ============ 底部状态行 ============
+// ============ 小型 WiFi 信号扇形图标 ============
+inline void drawWifiIconTo(lgfx::LovyanGFX& g, int x, int y) {
+  if (net.phase != WifiPhase::ONLINE) {
+    g.fillCircle(x + 8, y + 13, 2, C_WARN);
+    g.drawLine(x + 2, y + 3, x + 14, y + 15, C_WARN);
+    g.drawLine(x + 14, y + 3, x + 2, y + 15, C_WARN);
+    return;
+  }
+  int rssi = WiFi.RSSI();
+  uint16_t col = (rssi >= -65) ? RGB565(96,232,148) : (rssi >= -78 ? RGB565(255,204,80) : C_WARN);
+  uint16_t dim = lerp565(gGround, 0xFFFF, 40);
+  g.fillCircle(x + 8, y + 13, 2, col);
+  g.drawArc(x + 8, y + 13, 5, 4, 225, 315, col);
+  g.drawArc(x + 8, y + 13, 9, 8, 225, 315, (rssi >= -80) ? col : dim);
+  g.drawArc(x + 8, y + 13, 13, 12, 225, 315, (rssi >= -68) ? col : dim);
+}
+
+// ============ 底部状态行（y=214..240）============
 void drawStatusTo(lgfx::LovyanGFX& g, int y0) {
   g.fillRect(0, 214 - y0, 320, 26, gGround);
+  g.fillRect(0, 214 - y0, 320, 1, lerp565(gGround, 0xFFFF, 36));
   char buf[40];
   if (wx.hasData && wx.lastFetchT) {
     struct tm ft;
@@ -109,46 +254,77 @@ void drawStatusTo(lgfx::LovyanGFX& g, int y0) {
                     : (wx.err[0] ? wx.err : "等待");
     snprintf(buf, sizeof(buf), "更新 --:-- (%s)", why);
   }
-  drawCNTextT(g, 8, 218 - y0, buf, gFg);
-  char s[24];
-  snprintf(s, sizeof(s), "RSSI %d", WiFi.RSSI());
-  drawCNTextT(g, 150, 218 - y0, s, gFg);
+  drawCNTextT(g, 8, 219 - y0, buf, gFg);
+
+  if (net.phase != WifiPhase::ONLINE) {
+    drawCNTextT(g, 140, 219 - y0, "网络离线", C_WARN);
+  } else if (sen.shtOk) {
+    uint16_t cCol;
+    const char* cl = comfortLabel(cCol);
+    char tip[20];
+    snprintf(tip, sizeof(tip), "室内%s", cl);
+    drawCNTextT(g, 140, 219 - y0, tip, cCol);
+  } else {
+    drawCNTextT(g, 140, 219 - y0, sceneOverride >= 0 ? "场景预览" : "自动场景", gAcc);
+  }
+  drawWifiIconTo(g, 294, 218 - y0);
 }
 
-// ============ 条带文字合批：只画与本带 [y0,y0+40) 相交的元素 ============
+// ============ 条带文字合批：仅画与本带 [y0,y0+40) 相交的文字与卡片内容 ============
 void drawBandText(lgfx::LovyanGFX& g, int y0) {
   if (net.portal) return;
   int y1 = y0 + 40;
-  if (y0 < 58)                     drawClockTo(g, y0);   // 时钟+秒 y8..58
-  if (y0 < 92 && y1 > 64)          drawDateTo(g, y0);    // 日期 y64..92
-  if (y0 < 192)                    drawWeatherPanelTo(g, y0);  // 面板 y0..192（含传感器）
-  if (y1 > 214)                    drawStatusTo(g, y0);   // 状态行 y214..240
+  if (y0 < 58)              drawClockTo(g, y0, true, true);
+  if (y0 < 86 && y1 > 64)   drawDateTo(g, y0);
+  if (y0 < CARD_Y + CARD_H) drawWeatherPanelTo(g, y0, false);
+  if (y1 > 214)             drawStatusTo(g, y0);
 }
 
-// ============ 全屏直绘包装（供局部刷新/单次重绘调用）============
-void drawSensorPanel()          { drawSensorPanelTo(tft, 0); }
-void drawWeatherPanel()         { drawWeatherPanelTo(tft, 0); }
-void drawClock()                { drawClockTo(tft, 0); }
-void drawDate()                 { drawDateTo(tft, 0); }
-void drawStatus()               { drawStatusTo(tft, 0); }
+// ============ 局部直绘包装（低开销 1Hz 秒跳动 / 5s 传感器更新）============
+void drawSensorPanel()  { drawSensorPanelTo(tft, 0, true, 240); }
+void drawWeatherPanel() { drawWeatherPanelTo(tft, 0, true, 240); }
+void drawStatus()       { drawStatusTo(tft, 0); }
 
-// ============ 配网模式大屏引导页 ============
+void drawClockSecOnly() {
+  paintSkyRectTo(tft, 158, 8, 36, 28, 0);
+  drawClockTo(tft, 0, false, true);
+}
+
+void drawClock() {
+  paintSkyRectTo(tft, 8, 8, 186, 50, 0);
+  drawClockTo(tft, 0, true, true);
+}
+
+void drawDate() {
+  renderAnimFrame();   // 日期跨云层，直接经条带重绘避免抹云
+}
+
+// ============ 配网模式大屏引导页（卡片式 + 扫码连热点）============
 void drawPortalMain() {
-  tft.fillScreen(C_BG);
-  drawCNText(tft, 8, 8, "配网模式", C_WARN, C_BG);
-  drawCNText(tft, 8, 48, "1.手机WiFi连接热点:", C_FG, C_BG);
+  tft.fillScreen(RGB565(14,22,38));
+  tft.fillRect(0, 0, 320, 32, RGB565(24,42,72));
+  drawCNText(tft, 12, 8, "配网模式", C_WARN, RGB565(24,42,72));
+  drawCNText(tft, 224, 8, "请连接设置", RGB565(170,196,226), RGB565(24,42,72));
+
   String ap = WiFi.softAPSSID();
-  drawCNText(tft, 8, 76, ap.c_str(), C_ACCENT, C_BG);
-  drawCNText(tft, 8, 104, "2.密码 12345678", C_FG, C_BG);
-  drawCNText(tft, 8, 132, "3.浏览器访问:", C_FG, C_BG);
-  drawCNText(tft, 8, 160, "http://192.168.4.1", C_ACCENT, C_BG);
-  drawCNText(tft, 8, 196, "配置成功将自动联网", C_DIM, C_BG);
+  tft.fillRoundRect(10, 42, 184, 154, 8, RGB565(22,34,58));
+  tft.drawRoundRect(10, 42, 184, 154, 8, RGB565(56,88,136));
+  drawCNText(tft, 18, 52,  "1.连接设备热点:", C_FG, RGB565(22,34,58));
+  drawCNText(tft, 18, 76,  ap.c_str(), C_ACCENT, RGB565(22,34,58));
+  drawCNText(tft, 18, 102, "2.密码: 12345678", C_FG, RGB565(22,34,58));
+  drawCNText(tft, 18, 128, "3.浏览器访问:", C_FG, RGB565(22,34,58));
+  drawCNText(tft, 18, 152, "http://192.168.4.1", C_ACCENT, RGB565(22,34,58));
+
+  // 右侧二维码卡片：手机扫码直接弹出 WiFi 连接
+  tft.fillRoundRect(202, 42, 108, 154, 8, TFT_WHITE);
+  String wifiQr = "WIFI:T:WPA;S:" + ap + ";P:12345678;;";
+  tft.qrcode(wifiQr.c_str(), 210, 50, 92, 1, false);
+  drawCNText(tft, 216, 174, "扫码连热点", RGB565(18,36,64), TFT_WHITE);
+
+  drawCNText(tft, 12, 210, "配置成功将自动联网", C_DIM, RGB565(14,22,38));
 }
 
 // ============ 板载 OLED 状态屏 ============
-// 逐行更新：内容不变就跳过，变化时先整行涂黑再写。
-// 原先靠"不透明背景覆盖"避免全屏 clear 的闪动，但覆盖范围只到新文字的宽度，
-// 旧内容更长时右侧会留残字（配网热点名 → IP 就是典型）。整行涂黑开销同量级且干净。
 void oledLine(int row, const char* s) {
   static char last[4][40];
   if (row < 0 || row > 3) return;
@@ -165,7 +341,7 @@ void drawOled() {
     oledLine(0, b);
     oledLine(1, "pass 12345678");
     oledLine(2, "http://192.168.4.1");
-    oledLine(3, "配网中 等待手机");   // "配网模式 等待手机"≈132px，会把"机"右半裁掉
+    oledLine(3, "配网中 等待手机");
     return;
   }
   snprintf(b, sizeof(b), "IP %s",
@@ -178,12 +354,10 @@ void drawOled() {
            (unsigned long)(up / 3600) % 100, (unsigned long)((up / 60) % 60),
            (unsigned long)(ESP.getFreeHeap() / 1024));
   oledLine(2, b);
-  // 天气行：没有数据时不显示 -99C 哨兵；有数据时按实测像素宽度往回裁天气词，
-  // 保证温度始终完整（旧版 %-12s 按字节补空格，长词会把温度顶出 128px）
   if (wx.hasData) {
     char tbuf[8], wt[20];
     snprintf(tbuf, sizeof(tbuf), "%dC", wx.temp);
-    for (int n = 6; n >= 1; n--) {                 // 先给足 6 字，放不下就逐个减
+    for (int n = 6; n >= 1; n--) {
       utf8Trunc(wt, sizeof(wt), wx.text, n);
       snprintf(b, sizeof(b), "天气 %s %s", wt, tbuf);
       if (cnTextWidth(oled, b) <= 128) break;

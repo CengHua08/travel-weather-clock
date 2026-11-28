@@ -38,7 +38,7 @@ inline void utf8Trunc(char* out, size_t outSz, const char* s, int maxChars) {
 }
 
 // 混排行宽估算：ASCII 用当前字体 textWidth（与绘制推进一致），汉字按 16px。
-// 用于给固定宽度的窄面板（128px OLED / 116px 右面板）裁字，避免温度被挤出屏
+// 用于给固定宽度的窄面板（128px OLED / 106px 右面板）裁字，避免温度被挤出屏
 inline int cnTextWidth(lgfx::LovyanGFX& g, const char* s) {
   int w = 0;
   g.setFont(&lgfx::fonts::Font2);
@@ -61,20 +61,52 @@ inline const CnGlyph* findGlyph(const char* utf8) {
   return nullptr;
 }
 
-// 不透明背景版（整字块覆盖，用于状态屏/纯色底）
-// maxChars > 0 时限宽（按码点计，汉字 16px/字，防止溢出窄面板）
-inline int16_t drawCNText(lgfx::LovyanGFX& g, int16_t x, int16_t y,
-                          const char* s, uint16_t fg, uint16_t bg, int maxChars = 0) {
+// 单字 16x16 字模绘制复用 helper（opaque=true 为不透明块覆盖，false 为透明键跳点）
+inline void drawGlyph16(lgfx::LovyanGFX& g, int16_t x, int16_t y,
+                        const CnGlyph* gl, uint16_t fg, uint16_t bgOrKey, bool opaque) {
   static uint16_t buf[256];
+  if (!gl) {
+    g.drawRect(x, y, 16, 16, fg);
+    return;
+  }
+  for (int i = 0; i < 256; i++) {
+    bool on = gl->bits[(i >> 4) * 2 + ((i & 15) >> 3)] & (0x80 >> (i & 7));
+    buf[i] = on ? fg : bgOrKey;
+  }
+  if (opaque) g.pushImage(x, y, 16, 16, buf);
+  else        g.pushImage(x, y, 16, 16, buf, bgOrKey);
+}
+
+#define CN_T_MAGIC 0x0000
+
+// 统一实现：opaque=true 使用 bg；opaque=false 跳过透明键并可选绘制 1px 暗影
+inline int16_t drawCNTextImpl(lgfx::LovyanGFX& g, int16_t x, int16_t y,
+                              const char* s, uint16_t fg, uint16_t bg, bool opaque,
+                              int maxChars, bool shadow, uint16_t shadowCol) {
+  if (!s) return x;
+  // 透明键与前景/暗影冲突时自动错开，防止字形隐身
+  const uint16_t key = (fg == CN_T_MAGIC) ? (uint16_t)0x0001 : (uint16_t)CN_T_MAGIC;
+  const uint16_t skey = (shadowCol == CN_T_MAGIC) ? (uint16_t)0x0001 : (uint16_t)CN_T_MAGIC;
   g.setFont(&lgfx::fonts::Font2);
   int n = 0;
   while (*s && (maxChars <= 0 || n < maxChars)) {
     uint8_t c = (uint8_t)*s;
     if (c < 0x80) {
       char t[2] = { (char)c, 0 };
-      g.setTextColor(fg, bg);
-      g.setCursor(x, y);
-      g.print(t);
+      if (opaque) {
+        g.setTextColor(fg, bg);
+        g.setCursor(x, y);
+        g.print(t);
+      } else {
+        if (shadow) {
+          g.setTextColor(shadowCol);
+          g.setCursor(x + 1, y + 1);
+          g.print(t);
+        }
+        g.setTextColor(fg);
+        g.setCursor(x, y);
+        g.print(t);
+      }
       x += g.textWidth(t);
       s++;
       n++;
@@ -86,59 +118,25 @@ inline int16_t drawCNText(lgfx::LovyanGFX& g, int16_t x, int16_t y,
     if (got < len) break;
     ch[len] = 0;
     const CnGlyph* gl = findGlyph(ch);
-    if (gl) {
-      for (int i = 0; i < 256; i++) {
-        bool on = gl->bits[(i >> 4) * 2 + ((i & 15) >> 3)] & (0x80 >> (i & 7));
-        buf[i] = on ? fg : bg;
-      }
-      g.pushImage(x, y, 16, 16, buf);
-    } else {
-      g.drawRect(x, y, 16, 16, fg);            // 缺字（含 4 字节字符）画空心框
+    if (!opaque && shadow) {
+      drawGlyph16(g, x + 1, y + 1, gl, shadowCol, skey, false);
     }
+    drawGlyph16(g, x, y, gl, fg, opaque ? bg : key, opaque);
     x += 16;
     n++;
   }
   return x;
 }
 
-// 透明背景版：只画字形，bg 位置用透明色跳过（叠加在场景上用）
-#define CN_T_MAGIC 0x0000
+// 不透明背景版（整字块覆盖，用于状态屏/纯色底）
+inline int16_t drawCNText(lgfx::LovyanGFX& g, int16_t x, int16_t y,
+                          const char* s, uint16_t fg, uint16_t bg, int maxChars = 0) {
+  return drawCNTextImpl(g, x, y, s, fg, bg, true, maxChars, false, 0);
+}
+
+// 透明背景版：只画字形，可选 1px 暗影（叠加在动态场景上用）
 inline int16_t drawCNTextT(lgfx::LovyanGFX& g, int16_t x, int16_t y,
-                           const char* s, uint16_t fg, int maxChars = 0) {
-  static uint16_t buf[256];
-  // 透明键与前景色冲突时换一个：CN_T_MAGIC 是纯黑，纯黑字体否则会整字隐身
-  const uint16_t key = (fg == CN_T_MAGIC) ? (uint16_t)0xFFFF : (uint16_t)CN_T_MAGIC;
-  g.setFont(&lgfx::fonts::Font2);
-  int n = 0;
-  while (*s && (maxChars <= 0 || n < maxChars)) {
-    uint8_t c = (uint8_t)*s;
-    if (c < 0x80) {
-      char t[2] = { (char)c, 0 };
-      g.setTextColor(fg);
-      g.setCursor(x, y);
-      g.print(t);
-      x += g.textWidth(t);
-      s++;
-      n++;
-      continue;
-    }
-    int len = utf8Len(c);
-    char ch[5]; int got = 0;
-    for (int i = 0; i < len && *s; i++) { ch[i] = *s++; got++; }
-    if (got < len) break;
-    ch[len] = 0;
-    const CnGlyph* gl = findGlyph(ch);
-    if (gl) {
-      for (int i = 0; i < 256; i++) {
-        bool on = gl->bits[(i >> 4) * 2 + ((i & 15) >> 3)] & (0x80 >> (i & 7));
-        buf[i] = on ? fg : key;
-      }
-      g.pushImage(x, y, 16, 16, buf, key);
-    } else {
-      g.drawRect(x, y, 16, 16, fg);
-    }
-    x += 16;
-    n++;
-  }
-  return x;
+                           const char* s, uint16_t fg, int maxChars = 0,
+                           bool shadow = false, uint16_t shadowCol = 0) {
+  return drawCNTextImpl(g, x, y, s, fg, 0, false, maxChars, shadow, shadowCol);
 }
