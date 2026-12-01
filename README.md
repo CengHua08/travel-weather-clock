@@ -145,3 +145,7 @@ bash scripts/soak_test.sh 192.168.1.123
 
 - 本项目在开发过程中使用了 AI 辅助编程（需求拆解、代码生成、评审与回归），所有上板行为均经实机验证。
 - 仓库不包含任何 WiFi 密码或 API Key；运行时凭据只存在于设备 NVS 与本地 `secrets.h`。
+
+## License
+
+[MIT](LICENSE) © 2026 Mingwei Ceng
