@@ -1,4 +1,4 @@
-//  天气时钟 —— 2.4" ST7789 240x320 点屏测试
+// 天气时钟 —— 2.4" ST7789 240x320 点屏测试
 // 板卡: 天问 twen51 ESP32C3-Pro v1.0 (Arduino 板型选 ESP32C3 Dev Module)
 // 接线: SCLK=GPIO0  MOSI=GPIO1  CS=GPIO3  DC=GPIO4  RES=GPIO10  BLK=GPIO18
 //       VCC=3V3(绝不接5V/VBUS)  GND=GND
