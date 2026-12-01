@@ -17,7 +17,7 @@ constexpr size_t CFG_DISP_LEN = 40;
 // 配置（NVS 持久化，由 config_store 读写）
 struct AppConfig {
   char    ssid[CFG_SSID_LEN] = "test";
-  char    pass[CFG_PASS_LEN] = "YOUR_WIFI_PASSWORD";
+  char    pass[CFG_PASS_LEN] = "";
   char    city[CFG_CITY_LEN] = "湘潭";     // 天气查询城市（地级市）
   char    disp[CFG_DISP_LEN] = "湘潭";     // 显示名称（可含区县）
   uint8_t bright = 80;                     // 0-100

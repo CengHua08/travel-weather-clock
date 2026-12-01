@@ -4,9 +4,9 @@
 #include "app_state.h"
 
 // 首次开机默认值（之后以 NVS 保存的为准）
-// 注意：提交代码附件前应改为占位符，避免泄露真实热点密码
+// 首次开机默认值为占位符：连不上会自动进入 AP 配网，由用户在网页里填写真实热点
 static const char DEF_SSID[] = "test";
-static const char DEF_PASS[] = "YOUR_WIFI_PASSWORD";
+static const char DEF_PASS[] = "";
 static const char DEF_CITY[] = "湘潭";
 
 inline void loadConfig(AppConfig& c) {

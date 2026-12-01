@@ -18,8 +18,15 @@
 #include "root_ca.h"
 #include "display_ui.h"
 
-static const char API_KEY[] = "YOUR_SENIVERSE_KEY";   // 心知天气（提交附件前换 key）
-static const char AMAP_KEY[] = "YOUR_AMAP_KEY";   // 高德Web服务：IP定位免费档5000次/日、QPS3（提交附件前脱敏）
+// 凭据不入库：把 secrets.example.h 复制为 secrets.h 并填入自己的 key（该文件已被 .gitignore 忽略）
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#define WX_API_KEY   ""
+#define AMAP_API_KEY ""
+#endif
+static const char API_KEY[]  = WX_API_KEY;    // 心知天气
+static const char AMAP_KEY[] = AMAP_API_KEY;  // 高德 Web 服务：IP 定位免费档 5000 次/日、QPS 3
 
 inline String urlEncode(const char* s) {
   String out; char b[4];
