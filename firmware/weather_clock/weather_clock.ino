@@ -39,15 +39,44 @@ DNSServer    dns;
 LGFX         tft;
 LGFX_OLED    oled;
 
+// 板载 BOOT（GPIO9，低有效）仅在程序已经运行时作为配网按键。
+static const uint8_t PORTAL_BUTTON_PIN = 9;
+
+static void checkPortalButton() {
+  static bool armed = false;
+  static bool pressed = false;
+  static uint32_t pressedAt = 0;
+  if (digitalRead(PORTAL_BUTTON_PIN) == HIGH) {
+    armed = true;
+    pressed = false;
+    return;
+  }
+  if (!armed) return;
+  if (!pressed) {
+    pressed = true;
+    pressedAt = millis();
+    return;
+  }
+  if (millis() - pressedAt < 2000) return;
+
+  armed = false;  // 松手后才能再次触发
+  if (!net.manualPortal) startPortal(true);
+}
+
 // ============ 初始化 ============
 void setup() {
   Serial.begin(115200);
+  pinMode(PORTAL_BUTTON_PIN, INPUT_PULLUP);
   sensorInit();                  // Wire 必须先占住 I2C 端口，oled.init() 才会走 LovyanGFX 共享路径
   initDisplay();
   drawCNText(tft, 100, 100, "启动中", C_FG, C_BG);
 
   loadConfig(cfg);
-  netInit();                     // 天气/定位后台任务（必须先于任何 netRequestJob）
+  if (!netInit()) {
+    Serial.println("天气和定位后台任务初始化失败");
+    wx.phase = WeatherPhase::FAILED;
+    snprintf(wx.err, sizeof(wx.err), "任务失败");
+  }
   ledcAttach(18, 5000, 8);       // BLK 背光 PWM 5kHz 8bit
   applyBrightness();
   sceneInit();
@@ -66,17 +95,18 @@ void setup() {
   });
 
   // 开机连网：发起连接（状态机）→ 同步等待 → 失败进配网。开机/网页换网/自愈共用同一状态机
-  if (connRunBlocking(cfg.ssid, cfg.pass, 12000)) {
+  if (cfg.ssid[0] && connRunBlocking(cfg.ssid, cfg.pass, 12000)) {
     updateScene(true);           // 渲染场景底图（内含文字补画）
     drawOled();
   } else {
-    Serial.println("WiFi: FAIL, 进入配网模式");
+    Serial.println("WiFi 未配置或连接失败，进入配网模式");
     startPortal();
   }
 }
 
 // ============ 主循环：调度器（所有阻塞操作都在状态机/后台任务里）============
 void loop() {
+  checkPortalButton();
   if (net.portal) dns.processNextRequest();
   server.handleClient();         // 非阻塞：连接与天气都在别处推进，动画不再被卡停
   connTick();                    // WiFi 状态机（异步扫描 + 轮询连接）
@@ -98,11 +128,11 @@ void loop() {
   // 领取定位结果（网络任务不写 cfg，由这里落盘）
   NetResult r;
   if (pollNetResult(r)) {
-    if (r.ok) {
-      snprintf(cfg.city, sizeof(cfg.city), "%s", r.city);
-      snprintf(cfg.disp, sizeof(cfg.disp), "%s", r.city);
-      cfgVer++;                                              // 城市变更：旧结果判过期
-      if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "定位成功但保存失败");
+    net.locating = false;
+    if (r.ver != cfgVer) {
+      Serial.println("[定位] 忽略过期结果");
+    } else if (r.ok) {
+      if (!setWeatherCity(r.city, r.city)) snprintf(net.msg, sizeof(net.msg), "定位成功但保存失败");
       requestWeatherFetch(cfg.city, cfg.disp);
     } else {
       snprintf(net.msg, sizeof(net.msg), "定位失败，稍后重试");
@@ -129,20 +159,24 @@ void loop() {
     struct tm t;
     if (getLocalTime(&t, 0)) {
       if (!net.timeValid) { net.timeValid = true; uiDirty = true; }  // 首次同步成功，整屏补日期
-      static int lastSec = -1, lastMin = -1;
-      if (t.tm_sec != lastSec) {
-        lastSec = t.tm_sec;
-        if (!net.portal) {
-          if (t.tm_min != lastMin) {
-            lastMin = t.tm_min;
-            drawClock();
-            if (t.tm_sec == 0) { drawDate(); drawStatus(); }
-          } else {
-            drawClockSecOnly();
-          }
-          if (t.tm_min == 0 && t.tm_sec == 0)
-            configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
+      // 比较完整日历边界，主循环跳过第 0 秒或 NTP 校正时间时也能补刷。
+      static int lastDay = -1, lastHour = -1, lastMinute = -1;
+      int day = t.tm_year * 366 + t.tm_yday;
+      int hour = day * 24 + t.tm_hour;
+      int minute = hour * 60 + t.tm_min;
+      if (!net.portal) {
+        if (minute != lastMinute) {
+          drawClock();
+          if (day != lastDay) drawDate();
+          drawStatus();
+        } else {
+          drawClockSecOnly();
         }
+        if (lastHour != -1 && hour != lastHour && net.phase == WifiPhase::ONLINE)
+          configTzTime("CST-8", "ntp.aliyun.com", "ntp1.aliyun.com", "time1.cloud.tencent.com");
+        lastDay = day;
+        lastHour = hour;
+        lastMinute = minute;
       }
     }
     drawOled();                  // 每 1s 刷新状态屏（配网/离线模式也要刷）
@@ -151,7 +185,7 @@ void loop() {
   // 天气拉取：首次等 NTP（证书有效期校验依赖系统时钟）；
   // 之后按最近一次尝试结果定节奏——成功 10 分钟 / 失败 30 秒。
   // 不设 FETCHING 守卫：在途时间 ≪ 调度间隔，重复受理由 cfgVer 过期丢弃兜底（R3）
-  if (net.phase == WifiPhase::ONLINE && !net.portal && net.timeValid &&
+  if (netJobQ && net.phase == WifiPhase::ONLINE && !net.portal && net.timeValid &&
       (wx.phase == WeatherPhase::EMPTY ||
        millis() - wx.lastFetchTryMs > (wx.phase == WeatherPhase::OK ? 600000UL : 30000UL))) {
     requestWeatherFetch(cfg.city, cfg.disp);
@@ -159,7 +193,11 @@ void loop() {
 
   // 配网模式下每 2 分钟自动重试已存热点（keepAP：重试期间热点保持可用，手机不掉线）
   static uint32_t lastPortalRetry = 0;
-  if (net.portal && !connBusy() && !portalExitPending() && millis() - lastPortalRetry >= 120000) {
+  // 已经联网过的设备由 connTick 恢复原网络，首次配网则重试热点。
+  if (net.portalFailed && !netWasUp && !connBusy() && millis() - portalFailedAt >= 10000)
+    startPortal();
+  if (net.portal && !net.manualPortal && cfg.ssid[0] && !connBusy() && !portalExitPending() &&
+      millis() - lastPortalRetry >= 120000) {
     lastPortalRetry = millis();
     Serial.println("配网模式: 重试已存热点...");
     // 盲连（doScan=false）：网页 /api/scan 可能正在扫描，两边抢同一份 scanComplete

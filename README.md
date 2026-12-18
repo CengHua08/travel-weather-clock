@@ -69,7 +69,9 @@ firmware/
 scripts/
 ├── fetch_esp32_tools.py    # 板包工具链下载辅助
 ├── gen_font_cn16.py        # 16×16 中文字模生成
-├── smoke_test.sh           # 联网/天气/场景/定位接口冒烟测试
+├── smoke_test.sh           # Bash 兼容入口
+├── smoke_test.py           # 联网/天气/场景/定位接口冒烟测试
+├── test_smoke.py           # 离线检查冒烟测试的配置恢复逻辑
 └── soak_test.sh            # 长时间运行稳定性测试（heap/RSSI/uptime）
 ```
 
@@ -79,7 +81,7 @@ scripts/
 
 依赖：
 
-- Arduino-ESP32 core 3.x（`esp32:esp32`）
+- Arduino-ESP32 core 3.x（`esp32:esp32`），本次也已用 4.0.0 编译通过
 - [LovyanGFX](https://github.com/lovyan03/LovyanGFX)
 - [ArduinoJson](https://arduinojson.org/)（7.x）
 
@@ -115,6 +117,18 @@ arduino-cli upload -p COM5 \
 3. 在"WiFi 配置"里扫描并选择热点、输入密码，点"连接并保存"。
 4. 连接成功后设备重启网络栈，主屏开始显示时间与天气；同一局域网内可用设备 IP 访问控制页。
 
+### 手机无法访问设备时换网
+
+校园网、酒店网等可能隔离客户端或限制网段之间的访问。即使时钟显示 Wi-Fi 在线，手机也可能打不开控制页。
+
+1. 等时钟完成启动后，长按板载 **BOOT** 键约 **2 秒**，看到主屏配网二维码后松手。请在设备已经启动时操作。
+2. 手机扫码或手动加入屏幕显示的 `WeatherClock-XXXX` 热点，然后打开 <http://192.168.4.1>。
+3. 扫描或手动填入新 Wi-Fi，点击“连接并保存”。手动开启的配网热点会保持可用，直到新网络连接成功或设备重启。进入配网时会断开原网络，已保存的凭据仍可用于重启后的连接。
+
+如果热点启动失败，OLED 会提示重试。可以松开 BOOT 后重新长按。首次配网时设备会自动重试开启热点，之前已联网的设备会尝试恢复原网络。
+
+固件兼容旧版已保存的 WiFi 配置。换网成功后，SSID 和密码作为一条 NVS 记录保存。`/api/status` 的 `wifiOp` 为 `ok` 时表示已连接并保存，`unsaved` 表示仅本次连接成功，重启后仍读取上次保存的配置。`locating` 表示定位请求尚未处理完毕。
+
 控制页接口：
 
 | 方法 | 路径 | 作用 |
@@ -131,8 +145,13 @@ arduino-cli upload -p COM5 \
 
 ## 测试
 
+冒烟测试使用 Python 3.8+ 标准库。请等待设备联网并首次成功获取天气，确保电脑能访问设备 IP。测试会临时切换场景、修改城市并调用定位，结束或收到中断信号时会尝试恢复原城市、显示名和场景，并核对设备返回的状态。测试期间请勿同时修改设置。设备断电或网络中断可能阻止恢复，请在重新联网后检查设置。
+
 ```bash
-# 设备与 PC 同网段；配网模式下地址为 192.168.4.1
+# 离线检查测试脚本，不访问设备
+python -B scripts/test_smoke.py
+
+# 实机测试，也可直接运行 python scripts/smoke_test.py 192.168.1.123
 bash scripts/smoke_test.sh 192.168.1.123
 
 # 长跑采样，输出 soak.csv

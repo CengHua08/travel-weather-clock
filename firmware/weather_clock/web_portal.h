@@ -65,7 +65,8 @@ small{color:#5e7397}
 <select id="ssidSel" style="width:100%"><option value="">— 点上方扫描后在此选择 —</option></select>
 <input id="ssid" placeholder="WiFi名称（也可手动输入）">
 <input id="pass" type="password" placeholder="WiFi密码">
-<button onclick="setWifi()">连接并保存</button>
+<button id="wifiBtn" onclick="setWifi()">连接并保存</button>
+<div id="wifiResult" role="status"></div>
 <small>连接在后台进行；失败会保留原WiFi配置，结果见状态栏</small></div>
 
 <h2>其他</h2>
@@ -76,7 +77,7 @@ small{color:#5e7397}
 const $=id=>document.getElementById(id);
 let dirty={city:0,disp:0,br:0};   // 用户已编辑未保存的字段：3s 轮询不得覆盖
 async function st(){try{const r=await fetch('/api/status');const d=await r.json();
-$('city').textContent=d.city||'-';$('weather').textContent=(d.weather||'-')+' '+(d.temp??'?')+'℃';
+$('city').textContent=d.city||'-';$('weather').textContent=d.temp===-99?(d.wxErr||'--'):d.weather+' '+d.temp+'℃';
 $('rssi').textContent=d.rssi+'dBm';$('heap').textContent=d.heap+'K';$('up').textContent=d.up;
 $('ip').textContent=d.ip;
 if(!dirty.br&&document.activeElement!==$('br')){$('br').value=d.bright;$('brv').textContent=d.bright+'%'}
@@ -96,15 +97,36 @@ if(r.ok){dirty.city=0;dirty.disp=0}alert(r.ok?(r.msg||'已保存，正在刷新�
 async function locate(){const r=await post('/api/locate',{});alert(r.ok?'已发起定位，城市更新后自动刷新':(r.msg||'定位失败'));st()}
 async function setBright(){$('brv').textContent=$('br').value+'%';const r=await post('/api/bright',{v:$('br').value});if(r.ok)dirty.br=0;else alert(r.msg||'保存失败')}
 async function setScene(v){const r=await post('/api/scene',{v:v});if(!r.ok)alert(r.msg||'设置失败');else st()}
-async function setWifi(){if(!$('ssid').value)return alert('请输入WiFi名称');
-const r=await post('/api/wifi',{ssid:$('ssid').value,pass:$('pass').value});
-if(!r.ok)return alert(r.msg||'请求失败');
-alert('正在后台连接 '+$('ssid').value+'，结果会弹窗提示');watchWifi()}
-async function watchWifi(){let n=0;const t=setInterval(async()=>{try{const d=await(await fetch('/api/status')).json();
-if(d.wifiOp=='ok'){clearInterval(t);alert('已连接 '+d.wifiOpSsid+'，IP '+d.ip);st()}
-else if(d.wifiOp=='fail'){clearInterval(t);alert('连接 '+d.wifiOpSsid+' 失败，已保留原WiFi配置');st()}
-else if(++n>20){clearInterval(t);alert('连接超时，请稍后查看状态栏');st()}}
-catch(e){if(++n>20){clearInterval(t);alert('设备已切换网络，请重新连接后查看状态');}}},1500)}
+async function setWifi(){
+ const ssid=$('ssid').value.trim(), out=$('wifiResult');
+ if(!ssid)return alert('请输入WiFi名称');
+ $('wifiBtn').disabled=true;
+ out.textContent='正在连接 '+ssid+'…';
+ try{
+  const r=await post('/api/wifi',{ssid,pass:$('pass').value});
+  if(!r.ok){out.textContent=r.msg||'请求失败';return}
+  await watchWifi(ssid,out);
+ }catch(e){out.textContent='无法确认换网结果，请查看设备屏幕'}
+ finally{$('wifiBtn').disabled=false}
+}
+async function watchWifi(ssid,out){
+ const until=Date.now()+35000;
+ while(Date.now()<until){
+  const ctl=new AbortController(), timeout=setTimeout(()=>ctl.abort(),2000);
+  try{
+   const d=await(await fetch('/api/status',{cache:'no-store',signal:ctl.signal})).json();
+   if(d.wifiOpSsid===ssid){
+    if(d.wifiOp==='ok'||d.wifiOp==='unsaved'){
+     out.textContent='已连接 '+ssid+'，IP '+d.ip+(d.wifiOp==='ok'?'，已保存':'，凭据保存失败，重启后需重新配置');
+     return;
+    }
+    if(d.wifiOp==='fail'){out.textContent=d.netMsg||'连接失败，请重试';return}
+   }
+  }catch(e){}finally{clearTimeout(timeout)}
+  await new Promise(resolve=>setTimeout(resolve,750));
+ }
+ out.textContent='未收到换网结果，请查看设备屏幕上的 IP';
+}
 async function scan(){const r=await fetch('/api/scan');const d=await r.json();
 const sel=$('ssidSel');sel.textContent='';
 if(d.scanning){const o=document.createElement('option');o.textContent=d.msg||'扫描中...';sel.appendChild(o);setTimeout(scan,1000);return}
@@ -143,10 +165,11 @@ const char* wifiPhaseStr() {   // 连接状态机现状；配网模式由 mode �
   }
 }
 
-const char* wifiOpStr() {      // 网页换网操作凭据：none/switching/ok/fail
+const char* wifiOpStr() {      // 网页换网操作凭据：none/switching/ok/unsaved/fail
   switch (net.op) {
     case WifiOp::SWITCHING: return "switching";
     case WifiOp::OK:        return "ok";
+    case WifiOp::UNSAVED:   return "unsaved";
     case WifiOp::FAIL:      return "fail";
     default:                return "none";
   }
@@ -171,6 +194,7 @@ void setupServerRoutes() {
     doc["wifiPhase"] = wifiPhaseStr();
     doc["wifiOp"]    = wifiOpStr();
     doc["wifiOpSsid"] = net.opSsid;
+    doc["locating"] = net.locating;
     doc["wxPhase"] = wxPhaseStr();
     doc["wxErr"] = wx.err;
     doc["netMsg"] = net.msg;
@@ -219,12 +243,10 @@ void setupServerRoutes() {
     // 显示名同样按码点截断到 7 字：右面板 116px 只放得下 7 个汉字，超长会溢出屏幕
     char dt[CFG_DISP_LEN];
     utf8Trunc(dt, sizeof(dt), d2.length() ? d2.c_str() : c.c_str(), 7);
-    snprintf(cfg.city, sizeof(cfg.city), "%s", c.c_str());
-    snprintf(cfg.disp, sizeof(cfg.disp), "%s", dt);
-    bool saved = saveConfig(cfg);
-    cfgVer++;   // 城市变更：在途的旧城市结果将判过期丢弃（R3）
+    bool saved = setWeatherCity(c.c_str(), dt);
     bool accepted = requestWeatherFetch(cfg.city, cfg.disp);
     if (saved && accepted) sendResult(200, true, nullptr, nullptr, nullptr);
+    else if (saved && !netJobQ) sendResult(200, true, "城市已保存，天气任务不可用，请重启", nullptr, nullptr);
     else if (saved) sendResult(200, true, "城市已生效，刷新稍后自动执行（任务忙）", nullptr, nullptr);
     else sendResult(200, true, "城市已生效但NVS保存失败，重启后会丢失", nullptr, nullptr);
   });
@@ -271,13 +293,15 @@ void setupServerRoutes() {
   // 异步定位：后台任务跑，结果由主循环落盘后自动出现在 /api/status
   server.on("/api/locate", HTTP_POST, [] {
     if (net.phase != WifiPhase::ONLINE || net.portal) { sendResult(400, false, "无网络，先连接WiFi", nullptr, nullptr); return; }
+    if (!netJobQ) { sendResult(503, false, "定位任务不可用，请重启", nullptr, nullptr); return; }
     static uint32_t lastLocateMs = 0;               // 高德免费档限流保护：60s 最小间隔
-    if (lastLocateMs && millis() - lastLocateMs < 60000) {
+    if (net.locating || (lastLocateMs && millis() - lastLocateMs < 60000)) {
       sendResult(429, false, "定位过于频繁，请一分钟后再试", nullptr, nullptr); return;
     }
     if (!netRequestJob(NetJob::LOCATE, "", "")) {   // 受理必须确认：忙时不消费限流窗口
       sendResult(429, false, "任务忙，请稍后再试", nullptr, nullptr); return;
     }
+    net.locating = true;
     lastLocateMs = millis();                        // 实际受理后才计时
     sendResult(200, true, "定位中，成功后城市自动更新", nullptr, nullptr);
   });

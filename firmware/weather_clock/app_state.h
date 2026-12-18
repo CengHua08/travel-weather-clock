@@ -16,7 +16,7 @@ constexpr size_t CFG_DISP_LEN = 40;
 
 // 配置（NVS 持久化，由 config_store 读写）
 struct AppConfig {
-  char    ssid[CFG_SSID_LEN] = "test";
+  char    ssid[CFG_SSID_LEN] = "";         // 空表示尚未配网
   char    pass[CFG_PASS_LEN] = "";
   char    city[CFG_CITY_LEN] = "湘潭";     // 天气查询城市（地级市）
   char    disp[CFG_DISP_LEN] = "湘潭";     // 显示名称（可含区县）
@@ -46,12 +46,15 @@ extern WeatherState wx;
 // 网络：phase = 连接状态机现状；op = 网页换网操作凭据（前端轮询结果用，
 // 与整机在线状态区分——回连旧网成功不等于新网连接成功）
 enum class WifiPhase : uint8_t { OFFLINE, SCANNING, CONNECTING, ONLINE };
-enum class WifiOp : uint8_t { NONE, SWITCHING, OK, FAIL };
+enum class WifiOp : uint8_t { NONE, SWITCHING, OK, UNSAVED, FAIL };
 struct NetState {
   WifiPhase phase     = WifiPhase::OFFLINE;
   WifiOp    op        = WifiOp::NONE;
   char      opSsid[CFG_SSID_LEN] = "";       // 正在/刚换的目标网络
   bool      portal    = false;               // 配网模式
+  bool      manualPortal = false;         // BOOT 主动配网时暂停旧网重试
+  bool      portalFailed = false;         // 热点启动失败，显示并安排恢复
+  bool      locating = false;              // 已受理定位，等主循环领取结果
   bool      timeValid = false;
   char      msg[48]   = "";                  // 面向用户的网络状态提示
 };

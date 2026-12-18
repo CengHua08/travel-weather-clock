@@ -528,6 +528,7 @@ inline int activeSceneId() {
 
 // 天气 + 昼夜联动更新
 void updateScene(bool force) {
+  if (net.portal) return;  // 配网引导独占主屏，退出时 uiDirty 会全量重绘
   DayPhase wantDay = DayPhase::DAY;
   struct tm t;
   if (net.timeValid && getLocalTime(&t, 0)) {

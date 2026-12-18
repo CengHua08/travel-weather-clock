@@ -3,36 +3,58 @@
 #include <Preferences.h>
 #include "app_state.h"
 
-// 首次开机默认值（之后以 NVS 保存的为准）
-// 首次开机默认值为占位符：连不上会自动进入 AP 配网，由用户在网页里填写真实热点
-static const char DEF_SSID[] = "test";
-static const char DEF_PASS[] = "";
-static const char DEF_CITY[] = "湘潭";
+// SSID 与密码必须同时更新。NVS 单个 blob 为原子写入单位，保留旧键供升级时读取。
+struct WifiRecord {
+  uint8_t version;
+  char ssid[CFG_SSID_LEN];
+  char pass[CFG_PASS_LEN];
+};
+
+inline bool saveWifi(const AppConfig& c) {
+  if (!c.ssid[0]) return false;
+  WifiRecord record = {1, {}, {}};
+  snprintf(record.ssid, sizeof(record.ssid), "%s", c.ssid);
+  snprintf(record.pass, sizeof(record.pass), "%s", c.pass);
+  Preferences p;
+  if (!p.begin("wclock", false)) return false;
+  bool ok = p.putBytes("wifi", &record, sizeof(record)) == sizeof(record);
+  p.end();
+  return ok;
+}
 
 inline void loadConfig(AppConfig& c) {
+  c = AppConfig{};
   Preferences p;
-  p.begin("wclock", true);
-  p.getString("ssid", c.ssid, sizeof(c.ssid));
-  p.getString("pass", c.pass, sizeof(c.pass));
+  if (!p.begin("wclock", true)) return;  // 首次启动，命名空间尚不存在
+  WifiRecord record{};
+  bool valid;
+  if (p.isKey("wifi")) {
+    valid = p.getBytes("wifi", &record, sizeof(record)) == sizeof(record) &&
+            record.version == 1 && !record.ssid[sizeof(record.ssid)-1] &&
+            !record.pass[sizeof(record.pass)-1];
+  } else {
+    // 旧版保存过的两个字符串（含空密码），不能用默认值补齐残缺记录。
+    valid = p.getString("ssid", record.ssid, sizeof(record.ssid)) &&
+            p.getString("pass", record.pass, sizeof(record.pass));
+  }
+  if (valid && record.ssid[0]) {
+    snprintf(c.ssid, sizeof(c.ssid), "%s", record.ssid);
+    snprintf(c.pass, sizeof(c.pass), "%s", record.pass);
+  }
   p.getString("city", c.city, sizeof(c.city));
-  p.getString("disp", c.disp, sizeof(c.disp));
+  if (!c.city[0]) snprintf(c.city, sizeof(c.city), "%s", "湘潭");
+  if (!p.getString("disp", c.disp, sizeof(c.disp)) || !c.disp[0])
+    snprintf(c.disp, sizeof(c.disp), "%s", c.city);
   c.bright = p.getUChar("bright", 80);
   p.end();
-  if (!c.ssid[0]) snprintf(c.ssid, sizeof(c.ssid), "%s", DEF_SSID);
-  if (!c.pass[0]) snprintf(c.pass, sizeof(c.pass), "%s", DEF_PASS);
-  if (!c.city[0]) snprintf(c.city, sizeof(c.city), "%s", DEF_CITY);
-  if (!c.disp[0]) snprintf(c.disp, sizeof(c.disp), "%s", c.city);
   Serial.printf("配置: ssid=%s city=%s disp=%s bright=%d\n", c.ssid, c.city, c.disp, c.bright);
 }
 
-// 返回持久化是否成功；接口层据此提示"已保存/保存失败"，避免假成功。
-// 逐字段写入并逐条日志（不用 && 短路链）：任一字段失败仍尝试其余字段，且能定位失败项
+// 城市和亮度保存独立于 WiFi，避免重写上一次未能持久化的凭据。
 inline bool saveConfig(const AppConfig& c) {
   Preferences p;
   if (!p.begin("wclock", false)) return false;
   bool ok = true;
-  if (p.putString("ssid", c.ssid) != strlen(c.ssid)) { ok = false; Serial.println("NVS: ssid 写入失败"); }
-  if (p.putString("pass", c.pass) != strlen(c.pass)) { ok = false; Serial.println("NVS: pass 写入失败"); }
   if (p.putString("city", c.city) != strlen(c.city)) { ok = false; Serial.println("NVS: city 写入失败"); }
   if (p.putString("disp", c.disp) != strlen(c.disp)) { ok = false; Serial.println("NVS: disp 写入失败"); }
   if (p.putUChar("bright", c.bright) != 1)           { ok = false; Serial.println("NVS: bright 写入失败"); }

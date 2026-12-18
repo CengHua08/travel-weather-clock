@@ -347,7 +347,8 @@ void drawOled() {
   snprintf(b, sizeof(b), "IP %s",
            net.phase == WifiPhase::ONLINE ? WiFi.localIP().toString().c_str() : "----");
   oledLine(0, b);
-  snprintf(b, sizeof(b), "RSSI %d dBm", WiFi.RSSI());
+  if (net.portalFailed) snprintf(b, sizeof(b), "热点失败 重试");
+  else snprintf(b, sizeof(b), "RSSI %d dBm", WiFi.RSSI());
   oledLine(1, b);
   uint32_t up = millis() / 1000;
   snprintf(b, sizeof(b), "up %02lu:%02lu %3luK",

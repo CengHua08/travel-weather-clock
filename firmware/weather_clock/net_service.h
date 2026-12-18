@@ -60,7 +60,7 @@ struct NetJobMsg {
   uint32_t ver;                // 入队时的 cfgVer：结果带回用于判过期（R3）
 };
 // 定位结果：任务不写 cfg，由主循环领取后落盘
-struct NetResult { bool ok; char city[CFG_CITY_LEN]; };
+struct NetResult { bool ok; char city[CFG_CITY_LEN]; uint32_t ver; };
 // 天气结果：完整一份回传，主循环领取后统一提交 wx（一次提交一个完整结果，无跨任务脏写）
 struct WeatherUpdate {
   bool ok;
@@ -175,8 +175,8 @@ static void doFetchWeather(const NetJobMsg& job) {
 // 高德 IP 定位（HTTPS+根证书校验）。免费档 5000次/日、QPS3，Web 层另有 60s 限流。
 // 仅解析结果经 NetResult 回传主循环落盘 cfg（任务不写 cfg）。仅 IPv4、不解析国外 IP；
 // city 为空数组（直辖市/解析失败）回退 province，"局域网"视为失败。
-static void doLocate() {
-  NetResult r; r.ok = false; r.city[0] = 0;
+static void doLocate(uint32_t ver) {
+  NetResult r{}; r.ver = ver;
   WiFiClientSecure sec; sec.setCACert(ROOT_CA_GLOBALSIGN_R3);
   HTTPClient http;
   String url = String("https://restapi.amap.com/v3/ip?key=") + AMAP_KEY + "&output=json";
@@ -220,7 +220,7 @@ static void netTaskFunc(void*) {
     NetJobMsg m;
     if (xQueueReceive(netJobQ, &m, portMAX_DELAY) != pdTRUE) continue;
     if (m.type == NetJob::FETCH_WEATHER) doFetchWeather(m);
-    else if (m.type == NetJob::LOCATE)   doLocate();
+    else if (m.type == NetJob::LOCATE)   doLocate(m.ver);
   }
 }
 
@@ -237,15 +237,36 @@ inline bool netRequestJob(NetJob type, const char* city, const char* disp) {
 
 // 仅主循环调用：受理成功才标记"刷新中"并记录尝试时间（调度据此计节奏）
 inline bool requestWeatherFetch(const char* city, const char* disp) {
+  if (!netJobQ) {
+    wx.phase = WeatherPhase::FAILED;
+    snprintf(wx.err, sizeof(wx.err), "任务失败");
+    return false;
+  }
   if (!netRequestJob(NetJob::FETCH_WEATHER, city, disp)) return false;
   wx.phase = WeatherPhase::FETCHING;
   wx.lastFetchTryMs = millis();
   return true;
 }
 
-inline void netInit() {
+// 手动保存和自动定位使用相同的提交路径。失效旧城市的缓存，保留同城刷新失败时的有效值。
+inline bool setWeatherCity(const char* city, const char* disp) {
+  if (strcmp(cfg.city, city) || strcmp(cfg.disp, disp)) wx = WeatherState{};
+  snprintf(cfg.city, sizeof(cfg.city), "%s", city);
+  snprintf(cfg.disp, sizeof(cfg.disp), "%s", disp);
+  ++cfgVer;   // 即使重复保存同城，也撤销之前的定位操作
+  uiDirty = true;
+  return saveConfig(cfg);
+}
+
+inline bool netInit() {
   netJobQ = xQueueCreate(4, sizeof(NetJobMsg));
-  xTaskCreatePinnedToCore(netTaskFunc, "nettask", 8192, nullptr, 1, nullptr, 0);
+  if (!netJobQ) return false;
+  if (xTaskCreatePinnedToCore(netTaskFunc, "nettask", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    vQueueDelete(netJobQ);
+    netJobQ = nullptr;
+    return false;
+  }
+  return true;
 }
 
 // ============ 配网门户（热点 + DNS + 服务已就绪时开启）============
@@ -256,25 +277,28 @@ static bool     serverStarted = false;
 static uint32_t portalExitAtMs = 0;
 inline bool portalExitPending() { return portalExitAtMs != 0; }
 
-inline void enterAPMode() {
+// 热点启动失败时回到 STA；无已存网络则稍后重试热点，按键可立即重试。
+static uint32_t portalFailedAt = 0;
+
+inline bool enterAPMode() {
   uint64_t m = ESP.getEfuseMac();
   char apName[40];
   snprintf(apName, sizeof(apName), "WeatherClock-%04X", (uint16_t)(m >> 24));
-  WiFi.mode(WIFI_AP_STA);
+  if (!WiFi.mode(WIFI_AP_STA)) return false;
   WiFi.disconnect();
-  WiFi.softAP(apName, "12345678");
+  if (!WiFi.softAP(apName, "12345678")) return false;
   dns.stop();
-  dns.start(53, "*", WiFi.softAPIP());
-  server.begin();          // AP 网络接口已就绪，安全
+  // DNS 仅用于自动弹窗，失败时仍可直接访问热点 IP。
+  if (!dns.start(53, "*", WiFi.softAPIP())) Serial.println("配网 DNS 启动失败，请直接访问热点 IP");
+  server.begin();
   serverStarted = true;
-  portalExitAtMs = 0;
-  net.portal = true;
-  net.phase = WifiPhase::OFFLINE;
-  Serial.printf("配网热点: %s pass=12345678 ip=%s\n", apName, WiFi.softAPIP().toString().c_str());
+  Serial.printf("配网热点: %s ip=%s\n", apName, WiFi.softAPIP().toString().c_str());
+  return true;
 }
 
 inline void exitPortal() {
   net.portal = false;
+  net.manualPortal = false;
   dns.stop();
   WiFi.mode(WIFI_STA);
 }
@@ -365,14 +389,15 @@ static void connFinish(bool ok) {
   if (ok) {
     net.phase = WifiPhase::ONLINE;
     netWasUp = true;
+    net.portalFailed = false;
     net.msg[0] = 0;
     Serial.printf("WiFi: OK IP=%s\n", WiFi.localIP().toString().c_str());
     if (connReq.saveOnOk) {              // 验证成功才提交 NVS
       snprintf(cfg.ssid, sizeof(cfg.ssid), "%s", connReq.ssid);
       snprintf(cfg.pass, sizeof(cfg.pass), "%s", connReq.pass);
-      if (!saveConfig(cfg)) snprintf(net.msg, sizeof(net.msg), "已联网但配置保存失败");
+      net.op = saveWifi(cfg) ? WifiOp::OK : WifiOp::UNSAVED;
+      if (net.op == WifiOp::UNSAVED) snprintf(net.msg, sizeof(net.msg), "已联网但凭据保存失败");
     }
-    if (connReq.saveOnOk) net.op = WifiOp::OK;   // 先登记结果，窗口期内前端才轮询得到
     if (net.portal) {
       // 配网成功：热点再留 4s，等手机端取走 wifiOp=ok 与新 IP 再关。
       // 关热点会重建接口，server.begin() 放到窗口到期后（portalExitTick）
@@ -394,7 +419,7 @@ static void connFinish(bool ok) {
   net.phase = WifiPhase::OFFLINE;
   snprintf(net.msg, sizeof(net.msg), "连接 %s 失败", connReq.ssid);
   if (connReq.saveOnOk) net.op = WifiOp::FAIL;
-  if (net.portal) enterAPMode();         // 失败恢复热点，手机可重连重试
+  if (net.portal) WiFi.disconnect();     // keepAP 始终保留热点，只取消失败的 STA 连接
 }
 
 static void connTick() {
@@ -450,14 +475,25 @@ static void connTick() {
 
 // 进入配网：必须在"状态机里"动手，否则热点起来后在途的 CONNECTING 仍会推进，
 // 连上就把人从配网页面踢走（/api/portal 的经典症状）
-inline void startPortal() {
+inline void startPortal(bool manual = false) {
   connStep = ConnStep::IDLE;
   portalExitAtMs = 0;
   net.op = WifiOp::NONE;
-  net.portal = true;
   net.phase = WifiPhase::OFFLINE;
   uiDirty = true;
-  enterAPMode();
+  net.portal = enterAPMode();
+  net.manualPortal = net.portal && manual;
+  net.portalFailed = !net.portal;
+  if (net.portalFailed) {
+    portalFailedAt = millis();
+    dns.stop();
+    WiFi.mode(WIFI_STA);
+    snprintf(net.msg, sizeof(net.msg), "热点启动失败，请长按重试");
+    Serial.println(net.msg);
+    drawOled();
+    return;
+  }
+  net.msg[0] = 0;
   drawPortalMain();
   drawOled();
 }
